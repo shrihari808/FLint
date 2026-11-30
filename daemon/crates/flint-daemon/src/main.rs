@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use flint_core::PeerEnvironment;
+use flint_daemon::lifecycle::{self, Autostart, InstanceLock};
 use flint_daemon::profile::{load_profile, resolve_author, save_profile};
 use flint_daemon::server::{self, ServerConfig};
 use flint_daemon::{local_peer_env, resolve_data_dir};
@@ -96,6 +97,13 @@ enum Commands {
         #[arg(long)]
         no_plugin_scan: bool,
     },
+    /// Print the folder holding the daemon's log files
+    Logs,
+    /// Start the daemon automatically when you log in (per user, no admin rights)
+    Autostart {
+        #[command(subcommand)]
+        action: AutostartAction,
+    },
     /// Run a headless always-on P2P seeder node for 24/7 offline async replication
     Seeder {
         /// Pin and join one or more session invite tickets
@@ -108,6 +116,16 @@ enum Commands {
         #[arg(long, default_value_t = 60)]
         prefetch_interval_secs: u64,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum AutostartAction {
+    /// Start `flint-daemon serve` at every login
+    Enable,
+    /// Stop starting it at login
+    Disable,
+    /// Show whether it starts at login
+    Status,
 }
 
 #[derive(Subcommand, Debug)]
@@ -237,7 +255,9 @@ enum SessionAction {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let custom_data_dir = cli.data_dir.is_some();
     let data_dir = resolve_data_dir(cli.data_dir);
+    let log_dir = lifecycle::log_dir(&data_dir, custom_data_dir);
 
     match cli.command {
         Some(Commands::Inspect { path, json }) => cmd_inspect(path, json),
@@ -256,7 +276,12 @@ async fn main() -> Result<()> {
             port,
             local_only,
             no_plugin_scan,
-        }) => cmd_serve(data_dir, port, local_only, no_plugin_scan).await,
+        }) => cmd_serve(data_dir, log_dir, port, local_only, no_plugin_scan).await,
+        Some(Commands::Logs) => {
+            println!("{}", log_dir.display());
+            Ok(())
+        }
+        Some(Commands::Autostart { action }) => cmd_autostart(action),
         Some(Commands::Seeder {
             add_tickets,
             allow_write,
@@ -264,7 +289,7 @@ async fn main() -> Result<()> {
         }) => cmd_seeder(data_dir, add_tickets, allow_write, prefetch_interval_secs).await,
         None => {
             println!(
-                "flint-daemon {} — run with --help for commands (inspect, diff, scan-plugins, check, profile, session, serve, seeder).",
+                "flint-daemon {} — run with --help for commands (inspect, diff, scan-plugins, check, profile, session, serve, logs, autostart, seeder).",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(())
@@ -301,6 +326,8 @@ fn cmd_profile(data_dir: &Path, action: ProfileAction) -> Result<()> {
 // -----------------------------------------------------------------------------
 
 async fn cmd_session(data_dir: PathBuf, action: SessionAction) -> Result<()> {
+    // The stores can't be opened while `serve` (or another command) is using them.
+    let _lock = InstanceLock::acquire(&data_dir)?;
     // Prune needs a garbage-collection run before the process exits to actually free space.
     let options = match &action {
         SessionAction::Prune { dry_run: false, .. } => NodeOptions {
@@ -644,6 +671,7 @@ async fn cmd_seeder(
     allow_write: bool,
     prefetch_interval_secs: u64,
 ) -> Result<()> {
+    let _lock = InstanceLock::acquire(&data_dir)?;
     let node = SyncNode::start(&data_dir).await?;
     node.wait_online(Duration::from_secs(5)).await;
 
@@ -711,16 +739,15 @@ fn build_local_peer_env(node: &SyncNode, display_name: &str) -> PeerEnvironment 
 
 async fn cmd_serve(
     data_dir: PathBuf,
+    log_dir: PathBuf,
     port: Option<u16>,
     local_only: bool,
     no_plugin_scan: bool,
 ) -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::INFO)
-        .with_target(false)
-        .init();
+    let _log_guard = init_logging(&log_dir)?;
 
     let mut config = ServerConfig::new(&data_dir);
+    config.log_dir = log_dir.clone();
     config.port = port;
     config.scan_plugins = !no_plugin_scan;
     if local_only {
@@ -733,6 +760,7 @@ async fn cmd_serve(
         "Discovery: {} (port + token for clients)",
         data_dir.join(flint_core::api::DAEMON_INFO_FILE).display()
     );
+    println!("Logs:      {}", log_dir.display());
     println!("Stop with Ctrl+C or POST /shutdown.");
 
     tokio::select! {
@@ -742,6 +770,67 @@ async fn cmd_serve(
     }
     println!("Shutting down...");
     server.wait().await
+}
+
+/// Log to the terminal and to a daily log file in `log_dir` (the last
+/// [`lifecycle::LOG_FILES_KEPT`] are kept). FLint's own messages at INFO, dependencies at WARN.
+fn init_logging(log_dir: &Path) -> Result<tracing_appender::non_blocking::WorkerGuard> {
+    use tracing_subscriber::filter::Targets;
+    use tracing_subscriber::prelude::*;
+
+    std::fs::create_dir_all(log_dir)
+        .with_context(|| format!("cannot create log folder {}", log_dir.display()))?;
+    let file = tracing_appender::rolling::Builder::new()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("flint-daemon")
+        .filename_suffix("log")
+        .max_log_files(lifecycle::LOG_FILES_KEPT)
+        .build(log_dir)
+        .context("cannot open the log file")?;
+    let (file_writer, guard) = tracing_appender::non_blocking(file);
+    let filter = Targets::new()
+        .with_default(tracing::Level::WARN)
+        .with_target("flint_daemon", tracing::Level::INFO)
+        .with_target("flint_sync", tracing::Level::INFO);
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_target(false))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(file_writer),
+        )
+        .with(filter)
+        .init();
+    Ok(guard)
+}
+
+fn cmd_autostart(action: AutostartAction) -> Result<()> {
+    let autostart = Autostart::for_current_user()
+        .context("starting at login isn't supported on this system")?;
+    match action {
+        AutostartAction::Enable => {
+            autostart.enable()?;
+            println!("FLint will start when you log in ({}).", describe(&autostart));
+        }
+        AutostartAction::Disable => {
+            autostart.disable()?;
+            println!("FLint will no longer start when you log in.");
+        }
+        AutostartAction::Status => println!(
+            "Start at login: {} ({})",
+            if autostart.is_enabled() { "on" } else { "off" },
+            describe(&autostart)
+        ),
+    }
+    Ok(())
+}
+
+fn describe(autostart: &Autostart) -> String {
+    match &autostart.target {
+        lifecycle::AutostartTarget::WindowsRun { key, value } => format!(r"HKCU\{key} → {value}"),
+        lifecycle::AutostartTarget::LaunchAgent { plist, .. } => plist.display().to_string(),
+        lifecycle::AutostartTarget::XdgDesktop { file } => file.display().to_string(),
+    }
 }
 
 fn cmd_inspect(path: PathBuf, json: bool) -> Result<()> {
