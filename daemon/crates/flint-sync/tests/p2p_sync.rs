@@ -371,6 +371,16 @@ async fn zip_keeps_folder_structure() {
         zip.write_all(b"drum kick").unwrap();
         zip.start_file("Bass/kick.wav", opts).unwrap();
         zip.write_all(b"bass kick").unwrap();
+        // Zipped on a Mac: Finder metadata must be ignored, and a file name that is legal on
+        // macOS but not on Windows must still pull everywhere.
+        zip.start_file("__MACOSX/._song.flp", opts).unwrap();
+        zip.write_all(b"appledouble").unwrap();
+        zip.start_file("Drums/._kick.wav", opts).unwrap();
+        zip.write_all(b"appledouble").unwrap();
+        zip.start_file(".DS_Store", opts).unwrap();
+        zip.write_all(b"finder").unwrap();
+        zip.start_file("Vox/Intro: Lead?.wav", opts).unwrap();
+        zip.write_all(b"vox").unwrap();
         zip.finish().unwrap();
     }
 
@@ -381,7 +391,7 @@ async fn zip_keeps_folder_structure() {
         .await
         .unwrap();
     let keys: Vec<&String> = pushed.snapshot.assets.keys().collect();
-    assert_eq!(keys, vec!["Bass/kick.wav", "Drums/kick.wav"]);
+    assert_eq!(keys, vec!["Bass/kick.wav", "Drums/kick.wav", "Vox/Intro: Lead?.wav"]);
     assert!(pushed.missing_samples.is_empty());
 
     let pulled = node
@@ -390,6 +400,7 @@ async fn zip_keeps_folder_structure() {
         .unwrap();
     assert_eq!(std::fs::read(pulled.output_dir.join("Drums/kick.wav")).unwrap(), b"drum kick");
     assert_eq!(std::fs::read(pulled.output_dir.join("Bass/kick.wav")).unwrap(), b"bass kick");
+    assert_eq!(std::fs::read(pulled.output_dir.join("Vox/Intro_ Lead_.wav")).unwrap(), b"vox");
 
     node.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(&base);

@@ -76,11 +76,32 @@ const FL_STOCK_PLUGINS: &[&str] = &[
     "zgameeditor visualizer",
 ];
 
-/// Returns default OS-standard plugin search directories.
-pub fn default_plugin_dirs() -> Vec<PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        vec![
+/// Which operating system's plugin folders to list. Lets the macOS and Linux lists be
+/// unit-tested on any machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginOs {
+    Windows,
+    MacOs,
+    Linux,
+}
+
+impl PluginOs {
+    /// The OS this binary was built for.
+    pub fn current() -> Self {
+        if cfg!(target_os = "windows") {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else {
+            Self::Linux
+        }
+    }
+}
+
+/// System-wide plugin folders for an OS (what an installer with admin rights writes to).
+pub fn system_plugin_dirs(os: PluginOs) -> Vec<PathBuf> {
+    match os {
+        PluginOs::Windows => vec![
             PathBuf::from(r"C:\Program Files\Common Files\VST3"),
             PathBuf::from(r"C:\Program Files\Common Files\CLAP"),
             PathBuf::from(r"C:\Program Files\Common Files\VST2"),
@@ -88,55 +109,68 @@ pub fn default_plugin_dirs() -> Vec<PathBuf> {
             PathBuf::from(r"C:\Program Files\Steinberg\VSTPlugins"),
             PathBuf::from(r"C:\Program Files (x86)\Common Files\VST3"),
             PathBuf::from(r"C:\Program Files (x86)\VSTPlugins"),
-        ]
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let mut dirs = vec![
+        ],
+        // FL Studio for Mac hosts VST3, VST2 and Audio Units (`Components`).
+        PluginOs::MacOs => vec![
             PathBuf::from("/Library/Audio/Plug-Ins/VST3"),
             PathBuf::from("/Library/Audio/Plug-Ins/VST"),
             PathBuf::from("/Library/Audio/Plug-Ins/CLAP"),
             PathBuf::from("/Library/Audio/Plug-Ins/Components"),
-        ];
-        if let Ok(home) = std::env::var("HOME") {
-            dirs.push(PathBuf::from(&home).join("Library/Audio/Plug-Ins/VST3"));
-            dirs.push(PathBuf::from(&home).join("Library/Audio/Plug-Ins/CLAP"));
-        }
-        dirs
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        vec![
+        ],
+        PluginOs::Linux => vec![
             PathBuf::from("/usr/lib/vst3"),
             PathBuf::from("/usr/local/lib/vst3"),
             PathBuf::from("/usr/lib/clap"),
-        ]
+        ],
     }
 }
 
-/// Per-user plugin folders (no admin rights needed to install into these), plus any folders
-/// listed in the `FLINT_PLUGIN_DIRS` environment variable (`;`-separated on Windows,
-/// `:`-separated elsewhere) — use that for custom folders configured in FL Studio's
-/// *Manage plugins → Plugin search paths*.
-pub fn user_plugin_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    #[cfg(target_os = "windows")]
-    {
+/// Per-user plugin folders for an OS (no admin rights needed to install into these).
+/// `home` is the user's home folder; `local_app_data` is `%LOCALAPPDATA%` (Windows only).
+pub fn per_user_plugin_dirs(
+    os: PluginOs,
+    home: Option<&Path>,
+    local_app_data: Option<&Path>,
+) -> Vec<PathBuf> {
+    match os {
         // VST3 spec per-user location, and the CLAP equivalent.
-        if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            let common = PathBuf::from(local).join("Programs").join("Common");
-            dirs.push(common.join("VST3"));
-            dirs.push(common.join("CLAP"));
-        }
+        PluginOs::Windows => local_app_data
+            .map(|local| {
+                let common = local.join("Programs").join("Common");
+                vec![common.join("VST3"), common.join("CLAP")]
+            })
+            .unwrap_or_default(),
+        PluginOs::MacOs => home
+            .map(|home| {
+                let plugins = home.join("Library").join("Audio").join("Plug-Ins");
+                ["VST3", "VST", "CLAP", "Components"]
+                    .iter()
+                    .map(|sub| plugins.join(sub))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        PluginOs::Linux => home
+            .map(|home| vec![home.join(".vst3"), home.join(".clap"), home.join(".vst")])
+            .unwrap_or_default(),
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        if let Ok(home) = std::env::var("HOME") {
-            dirs.push(PathBuf::from(&home).join(".vst3"));
-            dirs.push(PathBuf::from(&home).join(".clap"));
-            dirs.push(PathBuf::from(&home).join(".vst"));
-        }
-    }
+}
+
+/// System-wide plugin folders for this OS.
+pub fn default_plugin_dirs() -> Vec<PathBuf> {
+    system_plugin_dirs(PluginOs::current())
+}
+
+/// Per-user plugin folders for this OS, plus any folders listed in the `FLINT_PLUGIN_DIRS`
+/// environment variable (`;`-separated on Windows, `:`-separated elsewhere) — use that for
+/// custom folders configured in FL Studio's *Manage plugins → Plugin search paths*.
+pub fn user_plugin_dirs() -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let mut dirs = per_user_plugin_dirs(
+        PluginOs::current(),
+        home.as_deref(),
+        local_app_data.as_deref(),
+    );
     if let Some(extra) = std::env::var_os("FLINT_PLUGIN_DIRS") {
         dirs.extend(std::env::split_paths(&extra).filter(|p| !p.as_os_str().is_empty()));
     }
@@ -407,6 +441,59 @@ fn is_project_newer_fl_version(project_ver: &str, peer_ver: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn macos_plugin_folders_cover_vst3_vst2_au_and_clap() {
+        let system = system_plugin_dirs(PluginOs::MacOs);
+        for sub in ["VST3", "VST", "CLAP", "Components"] {
+            assert!(
+                system.contains(&PathBuf::from(format!("/Library/Audio/Plug-Ins/{sub}"))),
+                "missing system {sub}"
+            );
+        }
+        let home = Path::new("/Users/alex");
+        let user = per_user_plugin_dirs(PluginOs::MacOs, Some(home), None);
+        for sub in ["VST3", "VST", "CLAP", "Components"] {
+            let expected = home.join("Library").join("Audio").join("Plug-Ins").join(sub);
+            assert!(user.contains(&expected), "missing per-user {sub}");
+        }
+        // Windows-only inputs don't leak into the macOS list.
+        assert_eq!(
+            per_user_plugin_dirs(PluginOs::MacOs, None, Some(Path::new("C:/x"))),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    #[test]
+    fn windows_per_user_folders_use_local_app_data() {
+        let local = Path::new(r"C:\Users\alex\AppData\Local");
+        let dirs = per_user_plugin_dirs(PluginOs::Windows, None, Some(local));
+        assert_eq!(
+            dirs,
+            vec![
+                local.join("Programs").join("Common").join("VST3"),
+                local.join("Programs").join("Common").join("CLAP"),
+            ]
+        );
+    }
+
+    #[test]
+    fn mac_bundles_are_recorded_without_recursing_into_them() {
+        // On macOS .vst3 / .component / .vst plugins are folders (bundles).
+        let dir = std::env::temp_dir().join(format!(
+            "flint_scan_bundles_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Serum2.vst3/Contents/MacOS")).unwrap();
+        std::fs::create_dir_all(dir.join("RC-20 Retro Color.component/Contents/MacOS")).unwrap();
+        std::fs::create_dir_all(dir.join("Vendor/ShaperBox 3.vst/Contents")).unwrap();
+        // A plugin-looking file inside a bundle must not be listed separately.
+        std::fs::write(dir.join("Serum2.vst3/Contents/MacOS/Inner.vst3"), b"x").unwrap();
+        let found = scan_plugin_dirs(&[dir.clone()]);
+        assert_eq!(found, vec!["RC-20 Retro Color", "Serum2", "ShaperBox 3"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
     use flint_core::{ChannelInfo, MixerInsertInfo};
 

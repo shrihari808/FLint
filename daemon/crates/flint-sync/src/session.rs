@@ -2,7 +2,7 @@ use crate::{SyncError, SyncNode};
 use anyhow::Context;
 use flint_core::{Comment, CrateItem, PeerEnvironment, ProjectManifest, Snapshot};
 use futures_lite::StreamExt;
-use iroh::EndpointId;
+use iroh::{EndpointAddr, EndpointId};
 use iroh_blobs::Hash;
 use iroh_docs::{
     api::{
@@ -11,9 +11,8 @@ use iroh_docs::{
     },
     engine::LiveEvent,
     store::{DownloadPolicy, Query},
-    Capability, DocTicket, NamespaceId,
+    Capability, CapabilityKind, ContentStatus, DocTicket, NamespaceId,
 };
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::File;
 use std::io::BufReader;
@@ -35,19 +34,11 @@ const PREFIX_LEGACY_BLOBS: &[u8] = b"blobs/";
 /// Name of the hidden folder FLint keeps inside project / pulled folders.
 pub const WORKSPACE_DIR: &str = ".flint";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SessionMeta {
-    pub name: String,
-    pub created_by: String,
-    pub created_at: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SessionCreated {
-    pub session_id: String,
-    pub invite_ticket: String,
-    pub meta: SessionMeta,
-}
+// Result types are part of the daemon's API contract, so they live in `flint-core`.
+pub use flint_core::api::{
+    ParentSource, PrefetchReport, PruneReport, PullResult, PushResult, RotateResult,
+    SessionCreated, SessionMeta, WorkspaceRecord,
+};
 
 /// How an invite ticket is generated.
 #[derive(Debug, Clone, Copy, Default)]
@@ -59,20 +50,6 @@ pub struct ShareOptions {
     pub hide_addresses: bool,
 }
 
-/// Where a pushed snapshot's parent came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ParentSource {
-    /// `--parent <snapshot_id>` was given.
-    Explicit,
-    /// Read from `.flint/<session_id>.json` in the project folder (written by pull / last push).
-    Workspace,
-    /// No workspace record; fell back to the newest snapshot in the session.
-    Latest,
-    /// First snapshot in the session.
-    None,
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct PushOptions {
     pub note: String,
@@ -81,21 +58,6 @@ pub struct PushOptions {
     pub parent: Option<String>,
     pub preview_audio_path: Option<PathBuf>,
     pub preview_peaks: Vec<f32>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PushResult {
-    pub snapshot: Snapshot,
-    pub new_blobs: usize,
-    pub reused_blobs: usize,
-    pub total_bytes_ingested: u64,
-    /// Samples referenced by the project that were not found on disk (not uploaded).
-    pub missing_samples: Vec<String>,
-    pub parent_source: ParentSource,
-    /// True when someone else pushed after your parent: this push starts a parallel branch.
-    pub diverged_from_latest: bool,
-    /// Newest snapshot in the session at push time (before this push).
-    pub latest_snapshot_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -118,20 +80,6 @@ impl Default for PullOptions {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PullResult {
-    pub snapshot: Snapshot,
-    pub output_dir: PathBuf,
-    pub flp_path: PathBuf,
-    pub files_written: usize,
-    /// Files that had to be downloaded from peers during this pull.
-    pub downloaded_blobs: usize,
-    /// How many sample paths inside the `.flp` were rewritten to point at the pulled files.
-    pub rewritten_sample_paths: usize,
-    /// Untouched copy of the `.flp` as pushed (only when paths were rewritten).
-    pub original_flp_path: Option<PathBuf>,
-}
-
 /// Which snapshots `prefetch` downloads files for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrefetchScope {
@@ -139,40 +87,32 @@ pub enum PrefetchScope {
     All,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PrefetchReport {
-    pub requested: usize,
-    pub already_local: usize,
-    pub downloaded: usize,
-    /// Hashes no reachable peer could provide before the deadline.
-    pub unavailable: Vec<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PruneReport {
-    pub kept_snapshots: usize,
-    pub pruned_snapshots: usize,
-    /// FLint tags released; their files are deleted on the next garbage-collection run.
-    pub released_blobs: usize,
-    /// Files still pinned by legacy `blobs/<hash>` doc entries from sessions created before
-    /// v0.2.1. These cannot be freed by prune (use `session rotate` to start a clean session).
-    pub legacy_pinned_blobs: usize,
-    pub dry_run: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RotateResult {
-    pub old_session_id: String,
-    pub created: SessionCreated,
-    pub copied_entries: usize,
-}
-
-/// Contents of `.flint/<session_id>.json`: which snapshot a working folder is based on.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkspaceRecord {
+/// A session this machine has joined or created (see [`SyncNode::list_sessions`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalSession {
     pub session_id: String,
-    pub base_snapshot_id: String,
-    pub updated_at: u64,
+    pub writable: bool,
+}
+
+/// A change in a session, simplified from iroh-docs' live events (see [`SyncNode::session_events`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionEvent {
+    /// An entry was written, here (`remote: false`) or by a peer. `content_ready` is false when
+    /// its record is still downloading; a later [`SessionEvent::ContentReady`] with the same
+    /// `content_hash` follows once it arrives.
+    EntryInserted {
+        key: String,
+        content_hash: String,
+        remote: bool,
+        content_ready: bool,
+    },
+    ContentReady { content_hash: String },
+    /// A peer connected for this session (endpoint ID).
+    NeighborUp(String),
+    /// A peer disconnected (endpoint ID).
+    NeighborDown(String),
+    /// A sync run with a peer finished.
+    SyncFinished,
 }
 
 impl SyncNode {
@@ -502,7 +442,7 @@ impl SyncNode {
         }
 
         let flp_hash = parse_hash(&snapshot.flp_blob)?;
-        let flp_path = out_dir.join(&snapshot.flp_filename);
+        let flp_path = out_dir.join(portable_file_name(&snapshot.flp_filename));
         self.export_blob_to_path(flp_hash, &flp_path).await?;
         files_written += 1;
 
@@ -862,6 +802,86 @@ impl SyncNode {
         Ok(stream)
     }
 
+    /// Live changes in a session as [`SessionEvent`]s (FLint's view of iroh-docs live events).
+    pub async fn session_events(
+        &self,
+        session_id: &str,
+    ) -> Result<impl futures_lite::Stream<Item = SessionEvent> + Send + Unpin + 'static, SyncError>
+    {
+        let stream = self.subscribe_session(session_id).await?;
+        Ok(Box::pin(stream.filter_map(|ev| match ev.ok()? {
+            LiveEvent::InsertLocal { entry } => Some(SessionEvent::EntryInserted {
+                key: String::from_utf8_lossy(entry.key()).to_string(),
+                content_hash: entry.content_hash().to_string(),
+                remote: false,
+                content_ready: true,
+            }),
+            LiveEvent::InsertRemote {
+                entry,
+                content_status,
+                ..
+            } => Some(SessionEvent::EntryInserted {
+                key: String::from_utf8_lossy(entry.key()).to_string(),
+                content_hash: entry.content_hash().to_string(),
+                remote: true,
+                content_ready: content_status == ContentStatus::Complete,
+            }),
+            LiveEvent::ContentReady { hash } => Some(SessionEvent::ContentReady {
+                content_hash: hash.to_string(),
+            }),
+            LiveEvent::NeighborUp(id) => Some(SessionEvent::NeighborUp(id.to_string())),
+            LiveEvent::NeighborDown(id) => Some(SessionEvent::NeighborDown(id.to_string())),
+            LiveEvent::SyncFinished(_) => Some(SessionEvent::SyncFinished),
+            LiveEvent::PendingContentReady => None,
+        })))
+    }
+
+    /// Every session this machine has created or joined, except ones it rotated away from.
+    pub async fn list_sessions(&self) -> Result<Vec<LocalSession>, SyncError> {
+        let stream = self.docs.list().await.context("failed to list sessions")?;
+        tokio::pin!(stream);
+        let mut all = Vec::new();
+        while let Some(item) = stream.next().await {
+            let (ns, kind) = item.context("failed to list sessions")?;
+            all.push(LocalSession {
+                session_id: ns.to_string(),
+                writable: matches!(kind, CapabilityKind::Write),
+            });
+        }
+        // `rotate` leaves the old session but iroh-docs still lists it; hide it.
+        let mut rotated_away = HashSet::new();
+        for s in &all {
+            let Ok(doc) = self.open_session_doc(&s.session_id).await else {
+                continue;
+            };
+            if let Ok(Some(entry)) = doc.get_one(Query::key_exact(KEY_ROTATED_FROM)).await {
+                if let Ok(bytes) = self.blobs.blobs().get_bytes(entry.content_hash()).await {
+                    rotated_away.insert(String::from_utf8_lossy(&bytes).to_string());
+                }
+            }
+        }
+        all.retain(|s| !rotated_away.contains(&s.session_id));
+        Ok(all)
+    }
+
+    /// Start live sync for a session that was joined in an earlier run (after a restart the
+    /// docs engine does not reconnect on its own). Dials every known collaborator and seeder.
+    /// Returns how many peers were dialled.
+    pub async fn resume_sync(&self, session_id: &str) -> Result<usize, SyncError> {
+        let doc = self.open_session_doc(session_id).await?;
+        let peers: Vec<EndpointAddr> = self
+            .providers_for(session_id, None)
+            .await
+            .into_iter()
+            .map(EndpointAddr::from)
+            .collect();
+        let count = peers.len();
+        doc.start_sync(peers)
+            .await
+            .context("failed to start session sync")?;
+        Ok(count)
+    }
+
     /// Wait until the session's metadata has synced from a peer (or `timeout` elapses).
     pub async fn wait_for_sync_ready(
         &self,
@@ -1108,6 +1128,9 @@ impl SyncNode {
             let Some(key) = sanitize_rel_key(entry.name()) else {
                 continue;
             };
+            if is_os_junk(&key) {
+                continue;
+            }
             if key.to_ascii_lowercase().ends_with(".flp") {
                 let depth = key.matches('/').count();
                 let better = match &flp_entry {
@@ -1137,6 +1160,9 @@ impl SyncNode {
             let Some(key) = sanitize_rel_key(entry.name()) else {
                 continue;
             };
+            if is_os_junk(&key) {
+                continue;
+            }
             let tmp = self.data_dir.join("tmp").join(Ulid::new().to_string());
             {
                 let mut out = File::create(&tmp)?;
@@ -1401,55 +1427,125 @@ fn basename(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
+/// Find a sample referenced by a `.flp` on this machine.
+///
+/// Paths inside `.flp` files are written by whichever OS saved the project: `C:\Users\...` or
+/// `Drums\kick.wav` from Windows, `/Users/...` or `Drums/kick.wav` from macOS. Both separators
+/// are accepted, and relative paths are resolved against the project folder (never the
+/// daemon's working directory). Falls back to `Samples/<name>`, `<name>` and the project's
+/// FL data folder.
 fn resolve_sample_path(
     raw_sample: &str,
     project_dir: &Path,
     data_path: Option<&str>,
 ) -> Option<PathBuf> {
-    let direct = PathBuf::from(raw_sample);
-    if direct.is_file() {
-        return Some(direct);
+    let direct = Path::new(raw_sample);
+    if direct.is_absolute() && direct.is_file() {
+        return Some(direct.to_path_buf());
     }
-    let basename = raw_sample.rsplit(['\\', '/']).next()?;
-    let candidates = [
-        project_dir.join("Samples").join(basename),
-        project_dir.join(basename),
-    ];
-    for c in candidates {
-        if c.is_file() {
-            return Some(c);
-        }
+    let segments: Vec<&str> = path_segments(raw_sample).collect();
+    let basename = *segments.last()?;
+    let mut candidates = Vec::new();
+    if !looks_absolute_or_variable(raw_sample) {
+        candidates.push(join_segments(project_dir, &segments));
     }
+    candidates.push(project_dir.join("Samples").join(basename));
+    candidates.push(project_dir.join(basename));
     if let Some(dp) = data_path {
         let dp_path = Path::new(dp);
-        for c in [dp_path.join("Samples").join(basename), dp_path.join(basename)] {
-            if c.is_file() {
-                return Some(c);
-            }
-        }
+        candidates.push(dp_path.join("Samples").join(basename));
+        candidates.push(dp_path.join(basename));
     }
-    None
+    candidates.into_iter().find(|c| c.is_file())
 }
 
-/// Normalize a relative path from a zip or folder into a safe `a/b/c` key
-/// (no empty, `.`, `..`, or drive-letter segments). `None` if nothing is left.
-fn sanitize_rel_key(raw: &str) -> Option<String> {
-    let parts: Vec<&str> = raw
-        .split(['/', '\\'])
-        .filter(|seg| !seg.is_empty() && *seg != "." && *seg != ".." && !seg.contains(':'))
-        .collect();
-    (!parts.is_empty()).then(|| parts.join("/"))
+/// True for absolute paths of any OS (`/x`, `\\server\x`, `C:\x`, `C:/x`) and FL path
+/// variables (`%FLStudioUserData%\...`), which are not relative to the project folder.
+fn looks_absolute_or_variable(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    raw.starts_with(['/', '\\', '%']) || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
 }
 
-fn sanitize_relative_join(root: &Path, rel: &str) -> PathBuf {
+fn join_segments(root: &Path, segments: &[&str]) -> PathBuf {
     let mut out = root.to_path_buf();
-    for seg in rel.split(['/', '\\']) {
-        if seg.is_empty() || seg == "." || seg == ".." || seg.contains(':') {
-            continue;
-        }
+    for seg in segments {
         out.push(seg);
     }
     out
+}
+
+/// Segments of a path written with either separator, without empty, `.`, `..` and drive-letter
+/// (`C:`) segments, so the result can never escape the folder it is joined to.
+fn path_segments(raw: &str) -> impl Iterator<Item = &str> {
+    raw.split(['/', '\\'])
+        .filter(|seg| !seg.is_empty() && *seg != "." && *seg != ".." && !is_drive_letter(seg))
+}
+
+fn is_drive_letter(seg: &str) -> bool {
+    let b = seg.as_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+/// Normalize a relative path from a zip or folder into a safe `a/b/c` key.
+/// `None` if nothing is left.
+fn sanitize_rel_key(raw: &str) -> Option<String> {
+    let parts: Vec<&str> = path_segments(raw).collect();
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// Join an asset key under `root` for writing, making every segment a valid file name on
+/// Windows, macOS and Linux (see [`portable_file_name`]).
+fn sanitize_relative_join(root: &Path, rel: &str) -> PathBuf {
+    let mut out = root.to_path_buf();
+    for seg in path_segments(rel) {
+        out.push(portable_file_name(seg));
+    }
+    out
+}
+
+/// A file name that every OS accepts. macOS and Linux allow `?`, `:`, `*`, `"`, `<`, `>`, `|`,
+/// trailing dots and names like `CON`; Windows does not, so a sample named `Intro: Vox?.wav` on
+/// a Mac would make the pull fail on Windows. Those characters become `_`, trailing dots and
+/// spaces are dropped, and reserved Windows names get a `_` prefix. Applied on every OS so a
+/// pulled project has the same layout everywhere (the pulled `.flp` is rewritten to match).
+fn portable_file_name(name: &str) -> String {
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+        "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    let mut out: String = name
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    while out.ends_with(['.', ' ']) {
+        out.pop();
+    }
+    if out.is_empty() {
+        return "_".to_string();
+    }
+    let stem = out.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    if RESERVED.contains(&stem.as_str()) {
+        out.insert(0, '_');
+    }
+    out
+}
+
+/// OS metadata that zip tools add and that is never part of a project: macOS `__MACOSX/`
+/// folders, `._*` AppleDouble files and `.DS_Store`; Windows `Thumbs.db` and `desktop.ini`.
+fn is_os_junk(key: &str) -> bool {
+    key.split('/').any(|seg| seg.eq_ignore_ascii_case("__MACOSX"))
+        || key.rsplit('/').next().is_some_and(|name| {
+            name.starts_with("._")
+                || name.eq_ignore_ascii_case(".DS_Store")
+                || name.eq_ignore_ascii_case("Thumbs.db")
+                || name.eq_ignore_ascii_case("desktop.ini")
+        })
 }
 
 fn parse_hash(hex: &str) -> Result<Hash, SyncError> {
@@ -1474,6 +1570,65 @@ mod tests {
         assert_eq!(sanitize_rel_key("..\\..\\evil.wav").as_deref(), Some("evil.wav"));
         assert_eq!(sanitize_rel_key("C:\\x\\y.wav").as_deref(), Some("x/y.wav"));
         assert_eq!(sanitize_rel_key("./"), None);
+        // A colon inside a (macOS) file name is kept; only drive letters are dropped.
+        assert_eq!(
+            sanitize_rel_key("Vox/Intro: Lead.wav").as_deref(),
+            Some("Vox/Intro: Lead.wav")
+        );
+    }
+
+    #[test]
+    fn file_names_are_valid_on_every_os() {
+        assert_eq!(portable_file_name("Intro: Lead?.wav"), "Intro_ Lead_.wav");
+        assert_eq!(portable_file_name("a<b>c|d*e\"f.wav"), "a_b_c_d_e_f.wav");
+        assert_eq!(portable_file_name("take 3. "), "take 3");
+        assert_eq!(portable_file_name("CON.wav"), "_CON.wav");
+        assert_eq!(portable_file_name("nul"), "_nul");
+        assert_eq!(portable_file_name("Console.wav"), "Console.wav");
+        assert_eq!(portable_file_name("..."), "_");
+        assert_eq!(portable_file_name("Kick 808.wav"), "Kick 808.wav");
+        let joined = sanitize_relative_join(Path::new("out"), "Vox/Intro: Lead.wav");
+        assert_eq!(joined, Path::new("out").join("Vox").join("Intro_ Lead.wav"));
+    }
+
+    #[test]
+    fn os_junk_is_recognised() {
+        assert!(is_os_junk("__MACOSX/Drums/._kick.wav"));
+        assert!(is_os_junk("Drums/._kick.wav"));
+        assert!(is_os_junk(".DS_Store"));
+        assert!(is_os_junk("Samples/Thumbs.db"));
+        assert!(!is_os_junk("Drums/kick.wav"));
+        assert!(!is_os_junk("song.flp"));
+    }
+
+    #[test]
+    fn sample_paths_from_either_os_resolve_against_the_project_folder() {
+        let dir = std::env::temp_dir().join(format!("flint_resolve_{}", Ulid::new()));
+        std::fs::create_dir_all(dir.join("Drums")).unwrap();
+        std::fs::create_dir_all(dir.join("Samples")).unwrap();
+        std::fs::write(dir.join("Drums").join("kick.wav"), b"k").unwrap();
+        std::fs::write(dir.join("Samples").join("snare.wav"), b"s").unwrap();
+        let kick = dir.join("Drums").join("kick.wav");
+        let snare = dir.join("Samples").join("snare.wav");
+
+        // Relative, written on Windows or on macOS.
+        assert_eq!(resolve_sample_path("Drums\\kick.wav", &dir, None), Some(kick.clone()));
+        assert_eq!(resolve_sample_path("Drums/kick.wav", &dir, None), Some(kick.clone()));
+        // Absolute path from the other OS: falls back to Samples/<name>.
+        assert_eq!(
+            resolve_sample_path("C:\\Users\\alex\\Loops\\snare.wav", &dir, None),
+            Some(snare.clone())
+        );
+        assert_eq!(
+            resolve_sample_path("/Users/alex/Music/snare.wav", &dir, None),
+            Some(snare)
+        );
+        // A real absolute path on this machine.
+        let abs = kick.to_string_lossy().to_string();
+        assert_eq!(resolve_sample_path(&abs, Path::new("elsewhere"), None), Some(kick));
+        // Nothing to find.
+        assert_eq!(resolve_sample_path("Drums/missing.wav", &dir, None), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

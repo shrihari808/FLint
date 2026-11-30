@@ -1,4 +1,7 @@
-//! Shared domain types for FLint (manifests, musical diffs, snapshots, comments, and crate items).
+//! Shared domain types for FLint (manifests, musical diffs, snapshots, comments, and crate items),
+//! plus the daemon's localhost API contract in [`api`].
+
+pub mod api;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -236,26 +239,37 @@ pub struct CrateItem {
     pub created_at: u64,
 }
 
-/// Real-time events pushed from `flint-daemon` to `FLint.vst3` over WebSocket.
+/// Real-time events pushed from `flint-daemon` to `FLint.vst3` over the `/events` WebSocket,
+/// one JSON text message each, tagged by `type` (e.g. `{"type":"snapshot_received", ...}`).
+///
+/// Clients must ignore unknown `type`s: new events can be added without an API version bump.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonEvent {
+    /// A collaborator connected to or disconnected from this daemon for a session.
     PeerPresence {
         session_id: String,
         node_id: String,
         display_name: String,
         online: bool,
     },
+    /// A snapshot record is now readable on this machine (pushed here or synced from a peer).
+    /// Its files may still be downloading; refresh `GET /sessions/{id}/state`.
     SnapshotReceived {
         session_id: String,
         snapshot_id: String,
+        /// True when it came from another machine.
+        #[serde(default)]
+        remote: bool,
     },
+    /// Reserved: per-file download progress. Not emitted yet.
     SyncProgress {
         session_id: String,
         blob_hash: String,
         bytes_done: u64,
         bytes_total: u64,
     },
+    /// A comment was added or updated (e.g. resolved).
     CommentAdded {
         session_id: String,
         comment_id: String,
@@ -264,9 +278,16 @@ pub enum DaemonEvent {
         session_id: String,
         item_id: String,
     },
+    /// Reserved for the project watcher (checklist 3.2). Not emitted yet.
     FlpModifiedOnDisk {
         session_id: String,
         flp_path: String,
         diff_summary: Vec<String>,
     },
+    /// A job started or finished. Carries the full job, including its output or error.
+    JobUpdated { job: api::JobInfo },
+    /// A session was created, joined or rotated on this machine: refresh `GET /sessions`.
+    SessionsChanged,
+    /// This client fell behind and `count` events were dropped: refresh all state.
+    EventsDropped { count: u64 },
 }

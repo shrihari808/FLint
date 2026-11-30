@@ -1,0 +1,475 @@
+//! Localhost API contract between `flint-daemon` and its clients (`FLint.vst3`, scripts, tests).
+//!
+//! Every request and response body of the daemon's HTTP API, and every WebSocket event, is a
+//! type in this module or in the crate root ([`crate::DaemonEvent`], [`crate::Snapshot`], ...).
+//! `ARCHITECTURE.md` §5.4 documents the same contract for the C++ side; keep the two in step.
+//!
+//! Compatibility rules:
+//! - [`API_VERSION`] changes only when an existing endpoint, field or event changes meaning or
+//!   is removed. Clients must refuse to talk to a daemon with a different `api_version`.
+//! - Adding an endpoint, an optional request field, a response field or an event variant does
+//!   not change the version. Clients must ignore fields and event types they don't know.
+
+use crate::{CompatibilityReport, Comment, CrateItem, CrateItemKind, Snapshot};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// Version of this contract. See the module docs for when it changes.
+pub const API_VERSION: u32 = 1;
+
+/// Port the daemon tries first. If it is taken, the daemon binds a free port instead; clients
+/// must read the real port from [`DaemonInfo`] (`daemon.json`), never assume this one.
+pub const DEFAULT_PORT: u16 = 47821;
+
+/// Header carrying the token from [`DaemonInfo::token`]. Required on every request, including
+/// the WebSocket upgrade.
+pub const TOKEN_HEADER: &str = "x-flint-token";
+
+/// File name of the discovery file written to the daemon's data directory.
+pub const DAEMON_INFO_FILE: &str = "daemon.json";
+
+// -----------------------------------------------------------------------------
+// Discovery
+// -----------------------------------------------------------------------------
+
+/// Contents of `daemon.json`, written when the server starts and removed on clean shutdown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonInfo {
+    pub port: u16,
+    /// Random secret for the [`TOKEN_HEADER`] header. Only the local user can read this file.
+    pub token: String,
+    pub pid: u32,
+    pub api_version: u32,
+    pub daemon_version: String,
+    pub started_at: u64,
+}
+
+/// `GET /health`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthResponse {
+    pub daemon_version: String,
+    pub api_version: u32,
+    pub node_id: String,
+    pub uptime_secs: u64,
+}
+
+// -----------------------------------------------------------------------------
+// Errors
+// -----------------------------------------------------------------------------
+
+/// Machine-readable error code. Clients switch on this; `message` is for humans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// Missing or wrong token (HTTP 401).
+    Unauthorized,
+    /// The request came from a web page (`Origin` header) or a foreign `Host` (HTTP 403).
+    Forbidden,
+    /// Malformed body or invalid argument (HTTP 400).
+    BadRequest,
+    /// Unknown route, job or blob (HTTP 404).
+    NotFound,
+    /// The session is not known on this machine (HTTP 404).
+    SessionNotFound,
+    /// The snapshot has not synced to this machine (HTTP 404).
+    SnapshotNotFound,
+    /// The ticket string could not be parsed (HTTP 400).
+    InvalidTicket,
+    /// Files could not be downloaded because no online peer has them (HTTP 503).
+    BlobsUnavailable,
+    /// A project file could not be parsed (HTTP 422).
+    ParseError,
+    /// Anything else (HTTP 500).
+    Internal,
+}
+
+/// Body of every non-2xx response, and of a failed job's `error`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiError {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+// -----------------------------------------------------------------------------
+// Profile
+// -----------------------------------------------------------------------------
+
+/// `GET /profile`, and the response to `PUT /profile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileResponse {
+    /// Name used for pushes and comments (saved name, else OS user name, else "Producer").
+    pub display_name: String,
+    /// False when no name has been saved and `display_name` is a fallback.
+    pub saved: bool,
+}
+
+/// `PUT /profile`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileUpdate {
+    pub display_name: String,
+}
+
+// -----------------------------------------------------------------------------
+// Sessions
+// -----------------------------------------------------------------------------
+
+/// `meta/session` record of a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMeta {
+    pub name: String,
+    pub created_by: String,
+    pub created_at: u64,
+}
+
+/// `POST /sessions` response (also part of [`RotateResult`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCreated {
+    pub session_id: String,
+    /// Write ticket. Gives the holder permanent write access: share only with collaborators.
+    pub invite_ticket: String,
+    pub meta: SessionMeta,
+}
+
+/// One entry of `GET /sessions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub session_id: String,
+    /// `None` until the session's metadata has synced from a peer.
+    pub meta: Option<SessionMeta>,
+    /// False for sessions joined with a read-only ticket.
+    pub writable: bool,
+}
+
+/// `POST /sessions`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateSessionRequest {
+    pub name: String,
+}
+
+/// `POST /sessions/join`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinSessionRequest {
+    pub ticket: String,
+}
+
+/// `POST /sessions/join` response. The session is usable at once; `job_id` tracks the
+/// initial sync (metadata plus the newest version's files).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinSessionResponse {
+    pub session_id: String,
+    pub job_id: String,
+}
+
+/// One collaborator in [`SessionState::peers`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerState {
+    pub node_id: String,
+    pub display_name: String,
+    pub fl_version: Option<String>,
+    pub installed_plugin_count: usize,
+    /// Connected to this daemon right now. Always true for `is_self`.
+    pub online: bool,
+    pub is_self: bool,
+    /// When the peer last published its environment (unix seconds).
+    pub updated_at: u64,
+}
+
+/// `GET /sessions/{id}/state`: everything the plugin needs to draw a session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionState {
+    pub session: SessionSummary,
+    pub peers: Vec<PeerState>,
+    /// Oldest first. Parallel branches are visible through `parent_ids`.
+    pub snapshots: Vec<Snapshot>,
+    pub comments: Vec<Comment>,
+    pub crate_items: Vec<CrateItem>,
+    /// The newest snapshot checked against every other collaborator's environment.
+    /// Empty when there are no snapshots or no other collaborators.
+    pub compatibility: Vec<CompatibilityReport>,
+}
+
+/// `POST /sessions/{id}/share`
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareRequest {
+    /// Read-only ticket (sync and download only). Use for seeders.
+    #[serde(default)]
+    pub read_only: bool,
+    /// Leave this machine's IP addresses out of the ticket.
+    #[serde(default)]
+    pub hide_ip: bool,
+}
+
+/// `POST /sessions/{id}/share` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareResponse {
+    pub ticket: String,
+}
+
+/// `POST /sessions/{id}/rotate` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RotateResult {
+    pub old_session_id: String,
+    pub created: SessionCreated,
+    pub copied_entries: usize,
+}
+
+// -----------------------------------------------------------------------------
+// Push / pull / sync / prune
+// -----------------------------------------------------------------------------
+
+/// `POST /sessions/{id}/push` (runs as a job).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PushRequest {
+    /// Absolute path of the `.flp` (or zipped loop `.zip`) to push.
+    pub flp_path: PathBuf,
+    #[serde(default)]
+    pub note: String,
+    /// Snapshot this version is based on. Defaults to the folder's `.flint` record, then the
+    /// newest snapshot.
+    #[serde(default)]
+    pub parent: Option<String>,
+    /// Optional audio preview captured by the plugin.
+    #[serde(default)]
+    pub preview_audio_path: Option<PathBuf>,
+    #[serde(default)]
+    pub preview_peaks: Vec<f32>,
+}
+
+/// Where a pushed snapshot's parent came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParentSource {
+    /// An explicit parent was given.
+    Explicit,
+    /// Read from `.flint/<session_id>.json` in the project folder (written by pull / last push).
+    Workspace,
+    /// No workspace record; fell back to the newest snapshot in the session.
+    Latest,
+    /// First snapshot in the session.
+    None,
+}
+
+/// Result of a push job.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PushResult {
+    pub snapshot: Snapshot,
+    pub new_blobs: usize,
+    pub reused_blobs: usize,
+    pub total_bytes_ingested: u64,
+    /// Samples referenced by the project that were not found on disk (not uploaded).
+    pub missing_samples: Vec<String>,
+    pub parent_source: ParentSource,
+    /// True when someone else pushed after your parent: this push starts a parallel branch.
+    pub diverged_from_latest: bool,
+    /// Newest snapshot in the session at push time (before this push).
+    pub latest_snapshot_id: Option<String>,
+}
+
+/// `POST /sessions/{id}/pull` (runs as a job).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequest {
+    /// Snapshot to pull. Defaults to the newest.
+    #[serde(default)]
+    pub snapshot_id: Option<String>,
+    /// Folder the version is written into (as `<out_dir>/<snapshot_id>[-N]/`). Defaults to
+    /// `Documents/FLint/<session_id>`.
+    #[serde(default)]
+    pub out_dir: Option<PathBuf>,
+    /// How long to keep trying to download missing files. Default 30.
+    #[serde(default)]
+    pub wait_secs: Option<u64>,
+    /// Rewrite sample paths inside the pulled `.flp`. Default true.
+    #[serde(default = "default_true")]
+    pub rewrite_sample_paths: bool,
+}
+
+impl Default for PullRequest {
+    fn default() -> Self {
+        Self {
+            snapshot_id: None,
+            out_dir: None,
+            wait_secs: None,
+            rewrite_sample_paths: true,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Result of a pull job.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PullResult {
+    pub snapshot: Snapshot,
+    pub output_dir: PathBuf,
+    pub flp_path: PathBuf,
+    pub files_written: usize,
+    /// Files that had to be downloaded from peers during this pull.
+    pub downloaded_blobs: usize,
+    /// How many sample paths inside the `.flp` were rewritten to point at the pulled files.
+    pub rewritten_sample_paths: usize,
+    /// Untouched copy of the `.flp` as pushed (only when paths were rewritten).
+    pub original_flp_path: Option<PathBuf>,
+}
+
+/// `POST /sessions/{id}/sync` (runs as a job).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncRequest {
+    /// Download the files of every snapshot, not just the newest.
+    #[serde(default)]
+    pub all: bool,
+    /// Default 30.
+    #[serde(default)]
+    pub wait_secs: Option<u64>,
+}
+
+/// Result of a sync job (and part of a join job).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrefetchReport {
+    pub requested: usize,
+    pub already_local: usize,
+    pub downloaded: usize,
+    /// Hashes no reachable peer could provide before the deadline.
+    pub unavailable: Vec<String>,
+}
+
+/// `POST /sessions/{id}/prune`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneRequest {
+    /// Number of newest snapshots whose files are kept.
+    pub keep: usize,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// `POST /sessions/{id}/prune` response.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneReport {
+    pub kept_snapshots: usize,
+    pub pruned_snapshots: usize,
+    /// FLint tags released; their files are deleted on the next garbage-collection run.
+    pub released_blobs: usize,
+    /// Files still pinned by legacy `blobs/<hash>` doc entries from sessions created before
+    /// v0.2.1. These cannot be freed by prune (rotate the session to start clean).
+    pub legacy_pinned_blobs: usize,
+    pub dry_run: bool,
+}
+
+/// Contents of `.flint/<session_id>.json`: which snapshot a working folder is based on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceRecord {
+    pub session_id: String,
+    pub base_snapshot_id: String,
+    pub updated_at: u64,
+}
+
+// -----------------------------------------------------------------------------
+// Comments, crate, blobs
+// -----------------------------------------------------------------------------
+
+/// `POST /sessions/{id}/comments`: add a comment, or update one when `id` is given.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CommentRequest {
+    /// Existing comment to update (e.g. to resolve it). Omit to add a new comment.
+    #[serde(default)]
+    pub id: Option<String>,
+    pub snapshot_id: String,
+    #[serde(default)]
+    pub bar: u32,
+    #[serde(default)]
+    pub beat: f32,
+    #[serde(default)]
+    pub time_sec: f64,
+    pub text: String,
+    #[serde(default)]
+    pub resolved: bool,
+}
+
+/// `POST /sessions/{id}/crate`: share a local file into the session's crate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CrateRequest {
+    pub file_path: PathBuf,
+    pub kind: CrateItemKind,
+    /// Display name. Defaults to the file name.
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub bpm: Option<f64>,
+    #[serde(default)]
+    pub start_bar: Option<u32>,
+    #[serde(default)]
+    pub length_bars: Option<u32>,
+    #[serde(default)]
+    pub source_track: Option<String>,
+    #[serde(default)]
+    pub peaks: Vec<f32>,
+}
+
+/// `GET /sessions/{id}/blobs/{hash}/path` response: a local file the plugin can play or
+/// drag into FL Studio.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobPathResponse {
+    pub path: PathBuf,
+}
+
+// -----------------------------------------------------------------------------
+// Jobs
+// -----------------------------------------------------------------------------
+
+/// Long operations (push, pull, sync, join) return [`JobAccepted`] at once and report their
+/// outcome through `GET /jobs/{id}` and the `job_updated` WebSocket event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobAccepted {
+    pub job_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobKind {
+    Push,
+    Pull,
+    Sync,
+    Join,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+    Running,
+    Succeeded,
+    Failed,
+}
+
+/// Result of a join job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinResult {
+    pub snapshots_synced: usize,
+    /// Files of the newest version downloaded while the inviter was online.
+    pub prefetch: PrefetchReport,
+}
+
+/// Output of a finished job, keyed by kind: `{"push": {...}}`, `{"pull": {...}}`, ...
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobOutput {
+    Push(PushResult),
+    Pull(PullResult),
+    Sync(PrefetchReport),
+    Join(JoinResult),
+}
+
+/// `GET /jobs/{id}`, one entry of `GET /jobs`, and the payload of `job_updated`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobInfo {
+    pub job_id: String,
+    pub kind: JobKind,
+    pub session_id: String,
+    pub status: JobStatus,
+    pub started_at: u64,
+    pub finished_at: Option<u64>,
+    /// Set when `status` is `succeeded`.
+    pub output: Option<JobOutput>,
+    /// Set when `status` is `failed`.
+    pub error: Option<ApiError>,
+}

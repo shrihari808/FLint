@@ -73,6 +73,9 @@ impl SyncNode {
     ) -> Result<Self, SyncError> {
         let data_dir = data_dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&data_dir)?;
+        // The data folder holds project files, the secret key and the API token: owner-only
+        // on macOS / Linux (where a new folder is world-readable by default).
+        restrict_to_owner(&data_dir)?;
         std::fs::create_dir_all(data_dir.join("tmp"))?;
 
         let secret_key = load_or_create_secret_key(&data_dir.join("secret.key"))?;
@@ -185,7 +188,9 @@ impl SyncNode {
     }
 
     /// Gracefully shut down the router (which also tears down docs, gossip, and blobs handlers).
-    pub async fn shutdown(self) -> Result<(), SyncError> {
+    /// Takes `&self` so a node shared by the daemon's tasks (`Arc<SyncNode>`) can be shut down;
+    /// don't use the node afterwards.
+    pub async fn shutdown(&self) -> Result<(), SyncError> {
         self.router
             .shutdown()
             .await
@@ -201,10 +206,51 @@ fn load_or_create_secret_key(path: &Path) -> Result<SecretKey, SyncError> {
         let raw = std::fs::read(path)?;
         if raw.len() == 32 {
             let bytes: [u8; 32] = raw.try_into().expect("checked length 32");
+            // Keys written by older versions had default permissions.
+            restrict_to_owner(path)?;
             return Ok(SecretKey::from_bytes(&bytes));
         }
     }
     let key = SecretKey::generate();
-    std::fs::write(path, key.to_bytes())?;
+    write_private_file(path, &key.to_bytes())?;
     Ok(key)
+}
+
+/// Write a file that only the current user can read: mode `0600` on macOS and Linux. On
+/// Windows, files under `%LOCALAPPDATA%` are already private to the user through its ACLs.
+/// Used for the node's secret key and the daemon's API token (`daemon.json`).
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(bytes)?;
+        // `mode` only applies when the file is created; tighten an existing file too.
+        restrict_to_owner(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)
+    }
+}
+
+/// `chmod 600` (files) / `700` (folders) on macOS and Linux; nothing on Windows.
+pub(crate) fn restrict_to_owner(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if path.is_dir() { 0o700 } else { 0o600 };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
 }

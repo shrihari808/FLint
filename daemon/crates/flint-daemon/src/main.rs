@@ -2,14 +2,16 @@
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use directories::ProjectDirs;
 use flint_core::PeerEnvironment;
+use flint_daemon::profile::{load_profile, resolve_author, save_profile};
+use flint_daemon::server::{self, ServerConfig};
+use flint_daemon::{local_peer_env, resolve_data_dir};
 use flint_sync::{
-    NodeOptions, ParentSource, PrefetchScope, PullOptions, PushOptions, ShareOptions, SyncNode,
+    NetworkMode, NodeOptions, ParentSource, PrefetchScope, PullOptions, PushOptions, ShareOptions,
+    SyncNode,
 };
-use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -81,6 +83,18 @@ enum Commands {
     Session {
         #[command(subcommand)]
         action: SessionAction,
+    },
+    /// Run the background daemon: the localhost HTTP + WebSocket API used by the FLint plugin
+    Serve {
+        /// Port to listen on (default: 47821, or a free port if that one is taken)
+        #[arg(long)]
+        port: Option<u16>,
+        /// Loopback-only networking: no relays or address lookup (for local testing)
+        #[arg(long)]
+        local_only: bool,
+        /// Don't scan installed plugins at startup
+        #[arg(long)]
+        no_plugin_scan: bool,
     },
     /// Run a headless always-on P2P seeder node for 24/7 offline async replication
     Seeder {
@@ -238,6 +252,11 @@ async fn main() -> Result<()> {
         }) => cmd_check(path, peer_name, peer_plugins, peer_fl_version, json),
         Some(Commands::Profile { action }) => cmd_profile(&data_dir, action),
         Some(Commands::Session { action }) => cmd_session(data_dir, action).await,
+        Some(Commands::Serve {
+            port,
+            local_only,
+            no_plugin_scan,
+        }) => cmd_serve(data_dir, port, local_only, no_plugin_scan).await,
         Some(Commands::Seeder {
             add_tickets,
             allow_write,
@@ -245,7 +264,7 @@ async fn main() -> Result<()> {
         }) => cmd_seeder(data_dir, add_tickets, allow_write, prefetch_interval_secs).await,
         None => {
             println!(
-                "flint-daemon {} — run with --help for commands (inspect, diff, scan-plugins, check, profile, session, seeder).",
+                "flint-daemon {} — run with --help for commands (inspect, diff, scan-plugins, check, profile, session, serve, seeder).",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(())
@@ -253,50 +272,9 @@ async fn main() -> Result<()> {
     }
 }
 
-fn resolve_data_dir(override_dir: Option<PathBuf>) -> PathBuf {
-    if let Some(dir) = override_dir {
-        return dir;
-    }
-    if let Some(proj) = ProjectDirs::from("dev", "FLint", "FLint") {
-        return proj.data_local_dir().to_path_buf();
-    }
-    PathBuf::from(".flint-data")
-}
-
 // -----------------------------------------------------------------------------
 // Profile (persistent display name)
 // -----------------------------------------------------------------------------
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct Profile {
-    display_name: String,
-}
-
-fn profile_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("profile.json")
-}
-
-fn load_profile(data_dir: &Path) -> Option<Profile> {
-    let raw = std::fs::read(profile_path(data_dir)).ok()?;
-    serde_json::from_slice::<Profile>(&raw)
-        .ok()
-        .filter(|p| !p.display_name.trim().is_empty())
-}
-
-/// `--author` flag > saved profile > OS user name > "Producer".
-fn resolve_author(data_dir: &Path, flag: Option<String>) -> String {
-    if let Some(name) = flag.filter(|n| !n.trim().is_empty()) {
-        return name.trim().to_string();
-    }
-    if let Some(p) = load_profile(data_dir) {
-        return p.display_name;
-    }
-    std::env::var("USERNAME")
-        .or_else(|_| std::env::var("USER"))
-        .ok()
-        .filter(|n| !n.trim().is_empty())
-        .unwrap_or_else(|| "Producer".to_string())
-}
 
 fn cmd_profile(data_dir: &Path, action: ProfileAction) -> Result<()> {
     match action {
@@ -311,12 +289,8 @@ fn cmd_profile(data_dir: &Path, action: ProfileAction) -> Result<()> {
             Ok(())
         }
         ProfileAction::Set { name } => {
-            let name = name.trim().to_string();
-            anyhow::ensure!(!name.is_empty(), "display name cannot be empty");
-            std::fs::create_dir_all(data_dir)?;
-            let profile = Profile { display_name: name };
-            std::fs::write(profile_path(data_dir), serde_json::to_vec_pretty(&profile)?)?;
-            println!("Saved display name: {}", profile.display_name);
+            let name = save_profile(data_dir, &name)?;
+            println!("Saved display name: {name}");
             Ok(())
         }
     }
@@ -728,17 +702,46 @@ async fn cmd_seeder(
 }
 
 fn build_local_peer_env(node: &SyncNode, display_name: &str) -> PeerEnvironment {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    PeerEnvironment {
-        node_id: node.node_id(),
-        display_name: display_name.to_string(),
-        fl_version: None,
-        installed_plugins: flint_vst_scan::scan_installed_plugins(),
-        updated_at: now,
+    local_peer_env(
+        node.node_id(),
+        display_name,
+        flint_vst_scan::scan_installed_plugins(),
+    )
+}
+
+async fn cmd_serve(
+    data_dir: PathBuf,
+    port: Option<u16>,
+    local_only: bool,
+    no_plugin_scan: bool,
+) -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_target(false)
+        .init();
+
+    let mut config = ServerConfig::new(&data_dir);
+    config.port = port;
+    config.scan_plugins = !no_plugin_scan;
+    if local_only {
+        config.network = NetworkMode::LocalOnly;
     }
+    let server = server::start(config).await?;
+    println!("flint-daemon {} serving on http://{}", env!("CARGO_PKG_VERSION"), server.addr);
+    println!("Node ID:   {}", server.node().node_id());
+    println!(
+        "Discovery: {} (port + token for clients)",
+        data_dir.join(flint_core::api::DAEMON_INFO_FILE).display()
+    );
+    println!("Stop with Ctrl+C or POST /shutdown.");
+
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => server.request_shutdown(),
+        // Woken by POST /shutdown as well: wait() below returns right away then.
+        _ = server.stopped() => {}
+    }
+    println!("Shutting down...");
+    server.wait().await
 }
 
 fn cmd_inspect(path: PathBuf, json: bool) -> Result<()> {

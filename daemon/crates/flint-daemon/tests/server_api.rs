@@ -1,0 +1,529 @@
+//! End-to-end tests of the localhost API: real HTTP + WebSocket clients against in-process
+//! daemons in `NetworkMode::LocalOnly` (loopback, no relays), so they run offline.
+//!
+//! This is the M3 exit check: create -> join -> push -> pull -> comment driven only through
+//! HTTP and the event stream, with no CLI.
+
+use flint_core::api::{
+    DaemonInfo, JobInfo, JobOutput, JobStatus, API_VERSION, DAEMON_INFO_FILE, TOKEN_HEADER,
+};
+use flint_daemon::server::{self, RunningServer, ServerConfig};
+use flint_sync::NetworkMode;
+use futures_lite::StreamExt;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+
+type Ws = tokio_tungstenite::WebSocketStream<
+    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+>;
+
+fn temp_base(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("flint_server_{name}_{}", ulid::Ulid::new()))
+}
+
+async fn start(data_dir: &Path, write_info_file: bool) -> RunningServer {
+    // reqwest (via Iroh) has rustls without a crypto provider; pick one before any client.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut config = ServerConfig::new(data_dir);
+    config.port = Some(0);
+    config.network = NetworkMode::LocalOnly;
+    config.write_info_file = write_info_file;
+    config.scan_plugins = false;
+    server::start(config).await.expect("start server")
+}
+
+/// Minimal HTTP client for one daemon.
+struct Client {
+    http: reqwest::Client,
+    base: String,
+    token: String,
+}
+
+impl Client {
+    fn new(server: &RunningServer) -> Self {
+        Self {
+            http: reqwest::Client::new(),
+            base: format!("http://{}", server.addr),
+            token: server.token.clone(),
+        }
+    }
+
+    async fn get(&self, path: &str) -> (u16, Value) {
+        let resp = self
+            .http
+            .get(format!("{}{path}", self.base))
+            .header(TOKEN_HEADER, &self.token)
+            .send()
+            .await
+            .expect("GET");
+        (resp.status().as_u16(), resp.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn send(&self, method: reqwest::Method, path: &str, body: Value) -> (u16, Value) {
+        let resp = self
+            .http
+            .request(method, format!("{}{path}", self.base))
+            .header(TOKEN_HEADER, &self.token)
+            .json(&body)
+            .send()
+            .await
+            .expect("request");
+        (resp.status().as_u16(), resp.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn post(&self, path: &str, body: Value) -> (u16, Value) {
+        self.send(reqwest::Method::POST, path, body).await
+    }
+
+    /// Poll a job until it finishes.
+    async fn wait_job(&self, job_id: &str, secs: u64) -> JobInfo {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+        loop {
+            let (status, body) = self.get(&format!("/jobs/{job_id}")).await;
+            assert_eq!(status, 200, "job lookup failed: {body}");
+            let job: JobInfo = serde_json::from_value(body).expect("job json");
+            if job.status != JobStatus::Running {
+                return job;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "job {job_id} still running after {secs}s"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    async fn events(&self) -> Ws {
+        let url = format!("{}/events", self.base.replacen("http", "ws", 1));
+        let mut req = url.into_client_request().unwrap();
+        req.headers_mut()
+            .insert(TOKEN_HEADER, self.token.parse().unwrap());
+        let (ws, _) = tokio_tungstenite::connect_async(req)
+            .await
+            .expect("websocket connect");
+        ws
+    }
+}
+
+/// Read events until one satisfies `pred`, or panic after `secs`.
+async fn wait_event(ws: &mut Ws, secs: u64, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    let mut seen = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, ws.next()).await {
+            Ok(Some(Ok(Message::Text(text)))) => {
+                let event: Value = serde_json::from_str(&text).expect("event json");
+                if pred(&event) {
+                    return event;
+                }
+                seen.push(event["type"].as_str().unwrap_or("?").to_string());
+            }
+            Ok(Some(Ok(_))) => {}
+            other => panic!("no '{what}' event (stream ended or timed out: {other:?}); saw {seen:?}"),
+        }
+    }
+}
+
+/// A tiny valid `.flp` with one sampler channel per sample path.
+fn build_test_flp(bpm_milli: u32, samples: &[&str]) -> Vec<u8> {
+    fn push_varint(out: &mut Vec<u8>, mut len: usize) {
+        loop {
+            let mut b = (len & 0x7F) as u8;
+            len >>= 7;
+            if len > 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if len == 0 {
+                break;
+            }
+        }
+    }
+    fn push_utf16(out: &mut Vec<u8>, id: u8, s: &str) {
+        let mut raw = Vec::new();
+        for u in s.encode_utf16() {
+            raw.extend_from_slice(&u.to_le_bytes());
+        }
+        raw.extend_from_slice(&0u16.to_le_bytes());
+        out.push(id);
+        push_varint(out, raw.len());
+        out.extend_from_slice(&raw);
+    }
+
+    let mut dt = Vec::new();
+    dt.push(199);
+    let ver = b"24.2.2.4597\0";
+    push_varint(&mut dt, ver.len());
+    dt.extend_from_slice(ver);
+    dt.push(156);
+    dt.extend_from_slice(&bpm_milli.to_le_bytes());
+    dt.extend_from_slice(&[17, 4, 18, 4]);
+    for (i, sample) in samples.iter().enumerate() {
+        dt.push(64);
+        dt.extend_from_slice(&(i as u16).to_le_bytes());
+        push_utf16(&mut dt, 203, &format!("Ch{i}"));
+        push_utf16(&mut dt, 196, sample);
+    }
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"FLhd");
+    out.extend_from_slice(&6u32.to_le_bytes());
+    out.extend_from_slice(&0i16.to_le_bytes());
+    out.extend_from_slice(&(samples.len() as u16).to_le_bytes());
+    out.extend_from_slice(&96u16.to_le_bytes());
+    out.extend_from_slice(b"FLdt");
+    out.extend_from_slice(&(dt.len() as u32).to_le_bytes());
+    out.extend_from_slice(&dt);
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn security_discovery_and_basic_endpoints() {
+    let base = temp_base("basic");
+    let server = start(&base, true).await;
+    let client = Client::new(&server);
+    let url = |p: &str| format!("http://{}{p}", server.addr);
+    let raw = reqwest::Client::new();
+
+    // daemon.json tells clients where the daemon is.
+    let info: DaemonInfo =
+        serde_json::from_slice(&std::fs::read(base.join(DAEMON_INFO_FILE)).unwrap()).unwrap();
+    assert_eq!(info.port, server.addr.port());
+    assert_eq!(info.token, server.token);
+    assert_eq!(info.api_version, API_VERSION);
+    assert_eq!(info.pid, std::process::id());
+    // The token and the node's secret key are private to this user on macOS / Linux.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: PathBuf| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(base.join(DAEMON_INFO_FILE)), 0o600);
+        assert_eq!(mode(base.join("secret.key")), 0o600);
+        assert_eq!(mode(base.clone()), 0o700);
+    }
+
+    // A second daemon on the same data dir refuses to start.
+    let mut second = ServerConfig::new(&base);
+    second.port = Some(0);
+    second.network = NetworkMode::LocalOnly;
+    second.scan_plugins = false;
+    let err = server::start(second).await.err().expect("second daemon must fail");
+    assert!(err.to_string().contains("already running"), "{err}");
+
+    // No token / wrong token.
+    let resp = raw.get(url("/health")).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 401);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["code"], "unauthorized");
+    let resp = raw
+        .get(url("/health"))
+        .header(TOKEN_HEADER, "wrong")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 401);
+
+    // Web pages are rejected even with the token.
+    let resp = raw
+        .get(url("/health"))
+        .header(TOKEN_HEADER, &server.token)
+        .header("origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 403);
+    let resp = raw
+        .get(url("/health"))
+        .header(TOKEN_HEADER, &server.token)
+        .header("host", "evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 403);
+
+    let (status, health) = client.get("/health").await;
+    assert_eq!(status, 200);
+    assert_eq!(health["api_version"], API_VERSION);
+    assert_eq!(health["node_id"], server.node().node_id());
+
+    let (status, body) = client.get("/no/such/thing").await;
+    assert_eq!((status, body["code"].as_str()), (404, Some("not_found")));
+
+    // Profile.
+    let (status, body) = client
+        .send(reqwest::Method::PUT, "/profile", json!({"display_name": "  Alice "}))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let (_, profile) = client.get("/profile").await;
+    assert_eq!(profile, json!({"display_name": "Alice", "saved": true}));
+    let (status, body) = client
+        .send(reqwest::Method::PUT, "/profile", json!({"display_name": ""}))
+        .await;
+    assert_eq!((status, body["code"].as_str()), (400, Some("bad_request")));
+    let (status, body) = client.post("/sessions", json!({"wrong": 1})).await;
+    assert_eq!((status, body["code"].as_str()), (400, Some("bad_request")));
+
+    // Sessions.
+    let (status, created) = client.post("/sessions", json!({"name": "Night Drive"})).await;
+    assert_eq!(status, 200, "{created}");
+    let sid = created["session_id"].as_str().unwrap().to_string();
+    assert!(created["invite_ticket"].as_str().unwrap().len() > 20);
+    let (_, sessions) = client.get("/sessions").await;
+    let listed = sessions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["session_id"] == sid.as_str())
+        .expect("new session listed");
+    assert_eq!(listed["meta"]["name"], "Night Drive");
+    assert_eq!(listed["writable"], true);
+
+    let (status, state) = client.get(&format!("/sessions/{sid}/state")).await;
+    assert_eq!(status, 200, "{state}");
+    assert_eq!(state["snapshots"], json!([]));
+    let me = &state["peers"][0];
+    assert_eq!((me["is_self"].as_bool(), me["display_name"].as_str()), (Some(true), Some("Alice")));
+
+    // Errors are specific.
+    let (status, body) = client
+        .post("/sessions/notasession/push", json!({"flp_path": "C:/x.flp"}))
+        .await;
+    assert_eq!((status, body["code"].as_str()), (404, Some("session_not_found")));
+    let (status, body) = client
+        .post(&format!("/sessions/{sid}/push"), json!({"flp_path": "relative.flp"}))
+        .await;
+    assert_eq!((status, body["code"].as_str()), (400, Some("bad_request")));
+    // Pulling from an empty session: the job fails with a specific code.
+    let (status, body) = client
+        .post(&format!("/sessions/{sid}/pull"), json!({"wait_secs": 1}))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let job = client.wait_job(body["job_id"].as_str().unwrap(), 10).await;
+    assert_eq!(job.status, JobStatus::Failed);
+    assert_eq!(
+        job.error.as_ref().map(|e| e.code),
+        Some(flint_core::api::ErrorCode::SnapshotNotFound)
+    );
+    let (status, body) = client.get("/jobs/nope").await;
+    assert_eq!((status, body["code"].as_str()), (404, Some("not_found")));
+
+    // Share with no body, a null body, and with options.
+    let resp = raw
+        .post(url(&format!("/sessions/{sid}/share")))
+        .header(TOKEN_HEADER, &server.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let (status, body) = client.post(&format!("/sessions/{sid}/share"), Value::Null).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = client
+        .post(&format!("/sessions/{sid}/share"), json!({"read_only": "yes"}))
+        .await;
+    assert_eq!((status, body["code"].as_str()), (400, Some("bad_request")));
+    let (status, body) = client
+        .post(&format!("/sessions/{sid}/share"), json!({"read_only": true}))
+        .await;
+    assert_eq!(status, 200, "{body}");
+
+    // Rotate: the new session replaces the old one in the list.
+    let (status, rotated) = client.post(&format!("/sessions/{sid}/rotate"), Value::Null).await;
+    assert_eq!(status, 200, "{rotated}");
+    assert_eq!(rotated["old_session_id"], sid.as_str());
+    let new_sid = rotated["created"]["session_id"].as_str().unwrap().to_string();
+    let (_, sessions) = client.get("/sessions").await;
+    let ids: Vec<&str> = sessions
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["session_id"].as_str())
+        .collect();
+    assert!(ids.contains(&new_sid.as_str()), "{ids:?}");
+    assert!(!ids.contains(&sid.as_str()), "rotated-away session still listed: {ids:?}");
+
+    let (status, jobs) = client.get("/jobs").await;
+    assert_eq!(status, 200);
+    assert_eq!(jobs.as_array().unwrap().len(), 1);
+
+    // Shutdown over HTTP removes daemon.json.
+    let (status, _) = client.post("/shutdown", Value::Null).await;
+    assert_eq!(status, 202);
+    tokio::time::timeout(Duration::from_secs(20), server.wait())
+        .await
+        .expect("server stops")
+        .expect("clean shutdown");
+    assert!(!base.join(DAEMON_INFO_FILE).exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_daemons_push_pull_comment_over_http() {
+    let base = temp_base("e2e");
+    let project = base.join("project_a");
+    std::fs::create_dir_all(project.join("Samples")).unwrap();
+    std::fs::write(project.join("Samples").join("Kick.wav"), b"RIFF_FAKE_KICK_0123456789").unwrap();
+    let flp = project.join("track.flp");
+    std::fs::write(&flp, build_test_flp(124_000, &[r"Samples\Kick.wav"])).unwrap();
+
+    let a = start(&base.join("daemon_a"), false).await;
+    let b = start(&base.join("daemon_b"), false).await;
+    // Local-only mode has no address lookup: introduce the nodes to each other.
+    a.node().add_peer_addr(b.node().endpoint_addr());
+    b.node().add_peer_addr(a.node().endpoint_addr());
+    let ca = Client::new(&a);
+    let cb = Client::new(&b);
+    ca.send(reqwest::Method::PUT, "/profile", json!({"display_name": "Alice"}))
+        .await;
+    cb.send(reqwest::Method::PUT, "/profile", json!({"display_name": "Bob"}))
+        .await;
+    let mut events_a = ca.events().await;
+    let mut events_b = cb.events().await;
+
+    // A creates, B joins.
+    let (_, created) = ca.post("/sessions", json!({"name": "Collab"})).await;
+    let sid = created["session_id"].as_str().unwrap().to_string();
+    let ticket = created["invite_ticket"].as_str().unwrap().to_string();
+    wait_event(&mut events_a, 5, "sessions_changed", |e| e["type"] == "sessions_changed").await;
+
+    let (status, joined) = cb.post("/sessions/join", json!({"ticket": ticket})).await;
+    assert_eq!(status, 200, "{joined}");
+    assert_eq!(joined["session_id"], sid.as_str());
+    let join_job = cb.wait_job(joined["job_id"].as_str().unwrap(), 60).await;
+    assert_eq!(join_job.status, JobStatus::Succeeded, "{:?}", join_job.error);
+    let (status, body) = cb.post("/sessions/join", json!({"ticket": "garbage"})).await;
+    assert_eq!((status, body["code"].as_str()), (400, Some("invalid_ticket")));
+
+    // A pushes through the API.
+    let (status, accepted) = ca
+        .post(
+            &format!("/sessions/{sid}/push"),
+            json!({"flp_path": flp, "note": "first idea"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{accepted}");
+    let job_id = accepted["job_id"].as_str().unwrap().to_string();
+    let job = ca.wait_job(&job_id, 30).await;
+    assert_eq!(job.status, JobStatus::Succeeded, "{:?}", job.error);
+    let Some(JobOutput::Push(pushed)) = job.output else {
+        panic!("push output missing")
+    };
+    let snapshot_id = pushed.snapshot.id.clone();
+    assert_eq!(pushed.snapshot.author, "Alice");
+    assert_eq!(pushed.snapshot.note, "first idea");
+    // The job's progress is on the event stream too.
+    wait_event(&mut events_a, 5, "job_updated (push finished)", |e| {
+        e["type"] == "job_updated"
+            && e["job"]["job_id"] == job_id.as_str()
+            && e["job"]["status"] == "succeeded"
+    })
+    .await;
+
+    // B hears about it without polling.
+    let received = wait_event(&mut events_b, 30, "snapshot_received", |e| {
+        e["type"] == "snapshot_received" && e["snapshot_id"] == snapshot_id.as_str()
+    })
+    .await;
+    assert_eq!(received["remote"], true);
+    assert_eq!(received["session_id"], sid.as_str());
+
+    // B's view of the session.
+    let (status, state) = cb.get(&format!("/sessions/{sid}/state")).await;
+    assert_eq!(status, 200, "{state}");
+    assert_eq!(state["session"]["meta"]["name"], "Collab");
+    assert_eq!(state["snapshots"][0]["id"], snapshot_id.as_str());
+    let names: Vec<&str> = state["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["display_name"].as_str())
+        .collect();
+    assert!(names.contains(&"Alice") && names.contains(&"Bob"), "{names:?}");
+
+    // B pulls the version into a new folder.
+    let out_dir = base.join("pulls_b");
+    let (status, accepted) = cb
+        .post(&format!("/sessions/{sid}/pull"), json!({"out_dir": out_dir}))
+        .await;
+    assert_eq!(status, 200, "{accepted}");
+    let job = cb.wait_job(accepted["job_id"].as_str().unwrap(), 60).await;
+    assert_eq!(job.status, JobStatus::Succeeded, "{:?}", job.error);
+    let Some(JobOutput::Pull(pulled)) = job.output else {
+        panic!("pull output missing")
+    };
+    assert_eq!(pulled.snapshot.id, snapshot_id);
+    assert!(pulled.flp_path.is_file());
+    assert!(pulled.output_dir.join("Samples").join("Kick.wav").is_file());
+    let (status, body) = cb
+        .post(&format!("/sessions/{sid}/pull"), json!({"out_dir": "relative"}))
+        .await;
+    assert_eq!((status, body["code"].as_str()), (400, Some("bad_request")));
+
+    // B comments; A is told.
+    let (status, comment) = cb
+        .post(
+            &format!("/sessions/{sid}/comments"),
+            json!({"snapshot_id": snapshot_id, "bar": 33, "beat": 1.0, "text": "Snare late"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{comment}");
+    assert_eq!(comment["author"], "Bob");
+    let comment_id = comment["id"].as_str().unwrap().to_string();
+    wait_event(&mut events_a, 30, "comment_added", |e| {
+        e["type"] == "comment_added" && e["comment_id"] == comment_id.as_str()
+    })
+    .await;
+    // Resolving keeps the author.
+    let (status, resolved) = cb
+        .post(
+            &format!("/sessions/{sid}/comments"),
+            json!({"id": comment_id, "snapshot_id": snapshot_id, "bar": 33, "text": "Snare late", "resolved": true}),
+        )
+        .await;
+    assert_eq!(status, 200, "{resolved}");
+    assert_eq!((resolved["resolved"].as_bool(), resolved["author"].as_str()), (Some(true), Some("Bob")));
+    let (status, body) = cb
+        .post(
+            &format!("/sessions/{sid}/comments"),
+            json!({"snapshot_id": "01NOTASNAPSHOT", "text": "x"}),
+        )
+        .await;
+    assert_eq!((status, body["code"].as_str()), (404, Some("snapshot_not_found")));
+
+    // Crate item and blob path.
+    let stem = base.join("stem.wav");
+    std::fs::write(&stem, b"RIFF_FAKE_STEM").unwrap();
+    let (status, item) = ca
+        .post(
+            &format!("/sessions/{sid}/crate"),
+            json!({"file_path": stem, "kind": "stem", "bpm": 124.0}),
+        )
+        .await;
+    assert_eq!(status, 200, "{item}");
+    assert_eq!(item["name"], "stem.wav");
+    let blob = item["blob"].as_str().unwrap().to_string();
+    wait_event(&mut events_b, 30, "crate_item_added", |e| e["type"] == "crate_item_added").await;
+    let (status, body) = cb
+        .get(&format!("/sessions/{sid}/blobs/{blob}/path?name=stem.wav"))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let local = PathBuf::from(body["path"].as_str().unwrap());
+    assert_eq!(std::fs::read(&local).unwrap(), b"RIFF_FAKE_STEM");
+
+    // Sync and prune report sensibly.
+    let (status, accepted) = cb.post(&format!("/sessions/{sid}/sync"), json!({"all": true})).await;
+    assert_eq!(status, 200, "{accepted}");
+    let job = cb.wait_job(accepted["job_id"].as_str().unwrap(), 60).await;
+    assert_eq!(job.status, JobStatus::Succeeded, "{:?}", job.error);
+    let (status, report) = cb
+        .post(&format!("/sessions/{sid}/prune"), json!({"keep": 5, "dry_run": true}))
+        .await;
+    assert_eq!(status, 200, "{report}");
+    assert_eq!(report["dry_run"], true);
+
+    a.shutdown().await.expect("shutdown a");
+    b.shutdown().await.expect("shutdown b");
+    let _ = std::fs::remove_dir_all(&base);
+}

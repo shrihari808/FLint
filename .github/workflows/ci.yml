@@ -1,0 +1,57 @@
+# Build and test FLint on every OS it ships for: Windows and macOS (Apple Silicon and Intel).
+# The macOS jobs are the only place the macOS-specific code paths (plugin folders, AU build,
+# file permissions) are compiled and tested, so keep them required.
+name: CI
+
+# Every branch push (PRs from this repo show these runs as their checks).
+on:
+  push:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  daemon:
+    name: Daemon (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-latest is Apple Silicon; macos-15-intel is GitHub's Intel macOS runner.
+        os: [windows-latest, macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: daemon
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: daemon
+      - name: Test (offline P2P + localhost API)
+        run: cargo test --workspace --locked
+
+  plugin:
+    name: Plugin (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      # JUCE is fetched by CMake (FetchContent). On macOS this builds VST3 + AU + Standalone as
+      # a universal (arm64 + x86_64) binary.
+      - name: Configure
+        run: cmake -S plugin -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Validate the Audio Unit (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R "$(find build -name 'FLint.component' -type d | head -n 1)" ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar || true
+          auval -v aufx Flnt Flnt

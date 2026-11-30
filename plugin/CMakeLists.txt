@@ -1,12 +1,22 @@
 cmake_minimum_required(VERSION 3.22)
 
+# macOS: one universal plugin (Apple Silicon + Intel), macOS 11+. These must be set before
+# project() and are ignored on other platforms. Override on the command line if needed.
+set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "macOS architectures")
+set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version")
+
 project(FLint VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# Locate JUCE: use local JUCE_DIR (defaults to C:/JUCE if present), otherwise fetch JUCE 8.0.12.
-set(JUCE_DIR "C:/JUCE" CACHE PATH "Path to local JUCE checkout")
+# Locate JUCE: use a local JUCE_DIR checkout if present, otherwise fetch JUCE 8.0.12.
+if(WIN32)
+    set(_flint_default_juce "C:/JUCE")
+else()
+    set(_flint_default_juce "$ENV{HOME}/JUCE")
+endif()
+set(JUCE_DIR "${_flint_default_juce}" CACHE PATH "Path to local JUCE checkout")
 
 if(EXISTS "${JUCE_DIR}/CMakeLists.txt")
     message(STATUS "FLint: Using local JUCE at ${JUCE_DIR}")
@@ -23,6 +33,12 @@ else()
     FetchContent_MakeAvailable(JUCE)
 endif()
 
+# FL Studio on Windows hosts VST3; FL Studio for Mac hosts VST3 and Audio Units (AU).
+set(FLINT_FORMATS VST3 Standalone)
+if(APPLE)
+    list(APPEND FLINT_FORMATS AU)
+endif()
+
 juce_add_plugin(FLint
     COMPANY_NAME                "FLint"
     IS_SYNTH                    FALSE
@@ -33,7 +49,9 @@ juce_add_plugin(FLint
     COPY_PLUGIN_AFTER_BUILD     FALSE
     PLUGIN_MANUFACTURER_CODE    Flnt
     PLUGIN_CODE                 Flnt
-    FORMATS                     VST3 Standalone
+    FORMATS                     ${FLINT_FORMATS}
+    BUNDLE_ID                   dev.flint.FLint
+    AU_MAIN_TYPE                kAudioUnitType_Effect
     PRODUCT_NAME                "FLint"
 )
 

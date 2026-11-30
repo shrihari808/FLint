@@ -12,7 +12,7 @@ Generic sync tools (Syncthing, Google Drive, Dropbox) treat DAW projects as opaq
 FLint splits collaboration cleanly across **two collaborating components**, so each does only what it is uniquely good at:
 
 1. **A Persistent Local Rust Daemon (`flint-daemon`)** — handles `.flp` parsing, musical diffing, installed-VST scanning, file watching, content-addressed deduplication, and pure-P2P replication.
-2. **A Lightweight VST3 Plugin (`FLint.vst3`)** — lives inside FL Studio's audio engine to capture bar-synced audio previews & stems, read live playhead/BPM transport info (`AudioPlayHead`), host bar-locked mix comments, and drag-and-drop shared stems/MIDI straight onto FL Studio's Playlist or Channel Rack.
+2. **A Lightweight Plugin (`FLint.vst3`, plus `FLint.component` (AU) on macOS)** — lives inside FL Studio's audio engine to capture bar-synced audio previews & stems, read live playhead/BPM transport info (`AudioPlayHead`), host bar-locked mix comments, and drag-and-drop shared stems/MIDI straight onto FL Studio's Playlist or Channel Rack.
 
 ### The Signature Workflow Loop
 1. Producer A edits their FL Studio project and saves (`Ctrl+S`).
@@ -68,6 +68,25 @@ flowchart LR
     SYNC <-->|"Optional 24/7 Async Sync"| SEED
 ```
 
+### Platforms
+
+FLint ships for **Windows and macOS** (Apple Silicon and Intel), the two platforms FL Studio runs on, and collaborators on either can work together on the same session. Rules that keep it that way:
+- **Daemon:** one Rust codebase. OS-specific code is limited to folder locations (plugin folders, app-data folder) and file permissions, and the per-OS lists are plain functions unit-tested on every OS.
+- **Projects move between OSes.** Sample paths inside a `.flp` may be Windows (`C:\...`, `Drums\kick.wav`) or macOS (`/Users/...`, `Drums/kick.wav`) style; both are understood. Pulled files get names valid on every OS (`Intro: Vox?.wav` → `Intro_ Vox_.wav`), and the pulled `.flp` is rewritten to point at them. Zips made on a Mac have their `__MACOSX/`, `._*` and `.DS_Store` entries ignored.
+- **Plugin:** VST3 on both; AU as well on macOS; universal (arm64 + x86_64) macOS build.
+- **CI** builds and tests the daemon on Windows, macOS arm64 and macOS Intel, and builds the plugin (validating the AU with `auval`) on Windows and macOS.
+
+| | Windows | macOS |
+|---|---|---|
+| Data folder (`daemon.json`, keys, blobs) | `%LOCALAPPDATA%\FLint\FLint\data\` | `~/Library/Application Support/dev.FLint.FLint/` |
+| Plugin formats | VST3 | VST3 + AU |
+| Plugin install (no admin) | `%LOCALAPPDATA%\Programs\Common\VST3\` | `~/Library/Audio/Plug-Ins/VST3/` and `.../Components/` |
+| Plugin folders scanned | `Program Files\Common Files\VST3`/`CLAP`/`VST2`, `VSTPlugins`, per-user `Programs\Common` | `/Library/Audio/Plug-Ins/{VST3,VST,CLAP,Components}` and the same under `~/Library` |
+| FL plugin database | `Documents\Image-Line\<FL>\Presets\Plugin database\Installed` | `~/Documents/Image-Line/<FL>/Presets/Plugin database/Installed` |
+| Default pull folder | `Documents\FLint\<session>` | `~/Documents/FLint/<session>` |
+| Private files | protected by the per-user AppData ACL | `0600` files, `0700` data folder |
+| Auto-start (planned) | per-user `HKCU\...\Run` entry | per-user LaunchAgent (`~/Library/LaunchAgents`) |
+
 ### Core Architectural Rules (Eliminating All V1 Pitfalls)
 1. **No Subprocess Spawning:** `flint-daemon` runs as a persistent background service (auto-started on login or launched once if not running). `FLint.vst3` communicates over `http://127.0.0.1:<port>` and `ws://127.0.0.1:<port>/events` on a background network thread — **never blocking JUCE's audio thread or message thread**.
 2. **Content-Addressed Storage, Never Zipped Blobs:** Projects are unpacked/read directly from FL Studio project folders (or extracted once if opened from a `.zip`). Every `.flp`, audio sample, preview clip, and stem is hashed with **BLAKE3** into `iroh-blobs`. Changing 1 MIDI note syncs only the ~500 KB `.flp` + metadata.
@@ -91,7 +110,7 @@ FLint/
 │       ├── flint-sync/        ← iroh (blobs + docs + gossip) P2P layer + seeder logic
 │       ├── flint-core/        ← Shared domain models (Session, Snapshot, Comment, CrateItem)
 │       └── flint-daemon/      ← Persistent HTTP/WS server, file watcher, CLI & --seeder mode
-├── plugin/                    ← JUCE VST3 Plugin (migrated from Projucer to CMake)
+├── plugin/                    ← JUCE plugin: VST3 (Windows + macOS) and AU (macOS), CMake
 │   ├── CMakeLists.txt
 │   └── Source/
 │       ├── PluginProcessor.*  ← Audio passthrough, PlayHead tracker, ring-buffer recorder, state
@@ -130,7 +149,7 @@ Produces human-readable structured changes automatically on every push:
 - Added / removed audio sample dependencies
 
 ### 5.2 Missing-Plugin & Environment Compatibility Guard
-- `flint-vst-scan` scans standard plugin directories (`C:\Program Files\Common Files\VST3`, VST2 paths, FL Studio native plugin list) and caches the local machine's installed plugins.
+- `flint-vst-scan` scans the standard plugin folders of the OS it runs on (see *Platforms* in §3: VST3 / VST2 / CLAP on Windows, plus AU `Components` on macOS, system-wide and per-user), FL Studio's own plugin database, and `FLINT_PLUGIN_DIRS`. On macOS plugins are bundle folders; each counts as one plugin.
 - Each peer publishes its installed plugin list + FL Studio version into the session's `iroh-docs` namespace (`peers/<node_id>/env`).
 - Before pushing or pulling, `flint-daemon` cross-references the `.flp`'s plugin inventory against every collaborator's `env` record and flags:
   - Missing third-party VSTs (with exact Channel or Mixer Insert number so you know which track to stem-capture!)
@@ -197,27 +216,72 @@ Every FLint collaboration session corresponds to one `iroh-docs` namespace (shar
 - Because `assets` maps relative paths to BLAKE3 hashes, `iroh-blobs` automatically skips downloading any sample you already have locally.
 
 ### 5.4 Localhost IPC Contract (`flint-daemon` ↔ `FLint.vst3`)
-Base URL: `http://127.0.0.1:47821` (configurable, written to `%LOCALAPPDATA%\FLint\daemon.json` with a random local auth token so random websites can't hit the daemon).
 
-**REST Endpoints:**
-- `GET /health` → daemon version, NodeId, uptime
-- `POST /sessions` → create a new session bound to a local project directory, returns `{ session_id, invite_ticket }`
-- `POST /sessions/join` → join via `invite_ticket` + target local directory
-- `GET /sessions/:id/state` → peers (online/offline), latest snapshots, plugin compatibility report, crate items, comments
-- `POST /sessions/:id/push` → parses current `.flp`, diffs vs parent, ingests new asset blobs + optional captured preview WAV, publishes snapshot
-- `POST /sessions/:id/pull/:snapshot_id` → downloads missing blobs via `iroh-blobs`, materializes version into a clean local folder (never silently clobbering unsaved work), returns path + option to open in FL Studio
-- `POST /sessions/:id/comments` → add/resolve bar-locked comment
-- `POST /sessions/:id/crate` → upload captured stem WAV / MIDI / preset into the shared crate
-- `GET /blobs/:hash/path` → ensures blob is materialized on local disk and returns a safe local file path (used by JUCE for waveform playback and native OS drag-and-drop into FL Studio!)
+This section is the source of truth for the C++ client. The Rust definitions of every body and event are in `daemon/crates/flint-core/src/api.rs` (plus `Snapshot`, `Comment`, `CrateItem` and `DaemonEvent` in `flint-core/src/lib.rs`); keep the two in step. Run the server with `flint-daemon serve`.
 
-**WebSocket Stream (`ws://127.0.0.1:47821/events`):**
-Pushes real-time events to the VST3 UI with zero polling:
-- `peer_presence` (`online` / `offline` / `syncing`)
-- `snapshot_received` (new version arrived from collaborator)
-- `sync_progress` (`{ blob_hash, bytes_done, bytes_total }`)
-- `comment_added`
-- `crate_item_added`
-- `flp_modified_on_disk` (triggers "Unpushed changes ready" badge + live diff preview inside the plugin!)
+**API version.** `api_version` is currently **1**. It changes only when an existing endpoint, field or event changes meaning or is removed. Adding endpoints, optional request fields, response fields or event types does not change it. Clients must refuse a daemon with a different `api_version` ("Please update FLint"), and must ignore fields and event `type`s they don't know.
+
+**Discovery.** On start the daemon writes `daemon.json` to its data directory (`%LOCALAPPDATA%\FLint\FLint\data\daemon.json` on Windows, `~/Library/Application Support/dev.FLint.FLint/daemon.json` on macOS, mode `0600`) and removes it on clean shutdown:
+```json
+{ "port": 47821, "token": "<64 hex chars>", "pid": 1234, "api_version": 1, "daemon_version": "0.2.1", "started_at": 1764500000 }
+```
+The daemon tries port 47821 and falls back to a free port, so always read the port from this file. If the file exists and its port accepts connections, a second daemon refuses to start.
+
+**Security.**
+- Binds `127.0.0.1` only.
+- Every request, including the WebSocket upgrade, needs header `X-FLint-Token: <token>` → else `401 unauthorized`.
+- Any request with an `Origin` header, or a `Host` other than `127.0.0.1:<port>` / `localhost:<port>`, gets `403 forbidden`. This stops web pages (including DNS-rebinding attacks) from using the daemon. The C++ HTTP/WebSocket client must therefore **not send an `Origin` header**.
+
+**Errors.** Every non-2xx response has the body `{ "code": "<code>", "message": "<text for humans>" }`. Codes: `unauthorized` (401), `forbidden` (403), `bad_request` (400), `invalid_ticket` (400), `not_found` (404), `session_not_found` (404), `snapshot_not_found` (404), `parse_error` (422, `.flp` could not be parsed), `blobs_unavailable` (503, no online peer has the files), `internal` (500).
+
+**Jobs.** Push, pull, sync and join can take seconds to minutes, so they return `{ "job_id": "..." }` at once. The outcome arrives as a `job_updated` event, or by polling `GET /jobs/{id}`:
+```json
+{ "job_id": "01J...", "kind": "push|pull|sync|join", "session_id": "...", "status": "running|succeeded|failed",
+  "started_at": 1764500000, "finished_at": 1764500004,
+  "output": { "push": { ...PushResult } },          // when succeeded; key = kind
+  "error": { "code": "blobs_unavailable", "message": "..." } }   // when failed
+```
+Request validation (unknown session, bad path) still fails synchronously with an error response, before a job is created. The daemon keeps the last 200 finished jobs.
+
+**REST endpoints** (all paths absolute, all paths in bodies must be absolute):
+
+| Method & path | Body | Response |
+|---|---|---|
+| `GET /health` | | `{ daemon_version, api_version, node_id, uptime_secs }` |
+| `GET /profile` | | `{ display_name, saved }` (`saved: false` = OS user name fallback) |
+| `PUT /profile` | `{ display_name }` | same as GET |
+| `GET /sessions` | | `[{ session_id, meta: { name, created_by, created_at } \| null, writable }]` |
+| `POST /sessions` | `{ name }` | `{ session_id, invite_ticket, meta }` (write ticket) |
+| `POST /sessions/join` | `{ ticket }` | `{ session_id, job_id }`; the join job waits for the first sync and downloads the newest version's files |
+| `GET /sessions/{id}/state` | | `{ session, peers: [{ node_id, display_name, fl_version, installed_plugin_count, online, is_self, updated_at }], snapshots (oldest first), comments, crate_items, compatibility: [CompatibilityReport] }` (newest snapshot vs every other peer) |
+| `POST /sessions/{id}/push` | `{ flp_path, note?, parent?, preview_audio_path?, preview_peaks? }` | job → `PushResult { snapshot, new_blobs, reused_blobs, total_bytes_ingested, missing_samples, parent_source, diverged_from_latest, latest_snapshot_id }` |
+| `POST /sessions/{id}/pull` | `{ snapshot_id?, out_dir?, wait_secs? (30), rewrite_sample_paths? (true) }` | job → `PullResult { snapshot, output_dir, flp_path, files_written, downloaded_blobs, rewritten_sample_paths, original_flp_path }`. Default `out_dir`: `Documents\FLint\<session name>`. Always a new folder. |
+| `POST /sessions/{id}/sync` | `{ all?, wait_secs? }` or empty | job → `{ requested, already_local, downloaded, unavailable }` |
+| `POST /sessions/{id}/prune` | `{ keep, dry_run? }` | `{ kept_snapshots, pruned_snapshots, released_blobs, legacy_pinned_blobs, dry_run }` |
+| `POST /sessions/{id}/share` | `{ read_only?, hide_ip? }` or empty | `{ ticket }` |
+| `POST /sessions/{id}/rotate` | | `{ old_session_id, created: { session_id, invite_ticket, meta }, copied_entries }` |
+| `POST /sessions/{id}/comments` | `{ id?, snapshot_id, bar?, beat?, time_sec?, text, resolved? }` | `Comment`. With `id`: updates that comment (keeps author and time), e.g. to resolve it. |
+| `POST /sessions/{id}/crate` | `{ file_path, kind: "stem"\|"midi"\|"preset", name?, bpm?, start_bar?, length_bars?, source_track?, peaks? }` | `CrateItem` |
+| `GET /sessions/{id}/blobs/{hash}/path?name=<file name>&wait_secs=<n>` | | `{ path }`: a local copy for playback or drag-out, downloaded first if needed (waits up to `wait_secs`, default 30). Moved under `/sessions/{id}` because the session says which peers to download from. |
+| `GET /jobs` / `GET /jobs/{id}` | | `[JobInfo]` / `JobInfo` |
+| `POST /shutdown` | | `202`; the daemon stops cleanly |
+| `GET /events` | | WebSocket upgrade (below) |
+
+**WebSocket stream (`ws://127.0.0.1:<port>/events`).** One JSON text message per event, tagged by `type`. Clients only receive; anything they send is ignored.
+
+| `type` | Fields | When |
+|---|---|---|
+| `snapshot_received` | `session_id, snapshot_id, remote` | A snapshot record became readable here (`remote: true` = from a peer). Its files may still be downloading; the daemon starts fetching the newest version's files automatically. |
+| `comment_added` | `session_id, comment_id` | A comment was added or updated, here or by a peer |
+| `crate_item_added` | `session_id, item_id` | A crate item was added |
+| `peer_presence` | `session_id, node_id, display_name, online` | A collaborator connected or disconnected for a session |
+| `job_updated` | `job: JobInfo` | A job started or finished |
+| `sessions_changed` | | A session was created, joined or rotated, or a joined session's name arrived: refresh `GET /sessions` |
+| `events_dropped` | `count` | This client fell behind and missed events: refresh everything |
+| `sync_progress` | `session_id, blob_hash, bytes_done, bytes_total` | *Reserved, not emitted yet* |
+| `flp_modified_on_disk` | `session_id, flp_path, diff_summary` | *Reserved for the project watcher (checklist 3.2), not emitted yet* |
+
+The usual client loop: connect the WebSocket first, then `GET` the state, then refresh the affected session whenever an event names it.
 
 ### 5.5 VST3 Audio Engine Design (`FLint.vst3`)
 - **Zero-latency transparent passthrough** in `processBlock()` — FLint never colors your mix.

@@ -3,11 +3,11 @@
 mod node;
 mod session;
 
-pub use node::{NetworkMode, NodeOptions, SyncNode};
+pub use node::{write_private_file, NetworkMode, NodeOptions, SyncNode};
 pub use session::{
-    read_workspace_record, ParentSource, PrefetchReport, PrefetchScope, PruneReport,
-    PullOptions, PullResult, PushOptions, PushResult, RotateResult, SessionCreated, SessionMeta,
-    ShareOptions, WorkspaceRecord, WORKSPACE_DIR,
+    read_workspace_record, LocalSession, ParentSource, PrefetchReport, PrefetchScope,
+    PruneReport, PullOptions, PullResult, PushOptions, PushResult, RotateResult, SessionCreated,
+    SessionEvent, SessionMeta, ShareOptions, WorkspaceRecord, WORKSPACE_DIR,
 };
 
 use thiserror::Error;
