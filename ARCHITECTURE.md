@@ -85,7 +85,8 @@ FLint ships for **Windows and macOS** (Apple Silicon and Intel), the two platfor
 | FL plugin database | `Documents\Image-Line\<FL>\Presets\Plugin database\Installed` | `~/Documents/Image-Line/<FL>/Presets/Plugin database/Installed` |
 | Default pull folder | `Documents\FLint\<session>` | `~/Documents/FLint/<session>` |
 | Private files | protected by the per-user AppData ACL | `0600` files, `0700` data folder |
-| Auto-start (planned) | per-user `HKCU\...\Run` entry | per-user LaunchAgent (`~/Library/LaunchAgents`) |
+| Auto-start (`flint-daemon autostart enable`, or `PUT /settings`) | per-user `HKCU\...\Run` value `FLint` | per-user LaunchAgent `~/Library/LaunchAgents/dev.flint.daemon.plist` |
+| Log files (`flint-daemon logs`) | `<data folder>\logs\` | `~/Library/Logs/FLint/` |
 
 ### Core Architectural Rules (Eliminating All V1 Pitfalls)
 1. **No Subprocess Spawning:** `flint-daemon` runs as a persistent background service (auto-started on login or launched once if not running). `FLint.vst3` communicates over `http://127.0.0.1:<port>` and `ws://127.0.0.1:<port>/events` on a background network thread — **never blocking JUCE's audio thread or message thread**.
@@ -263,6 +264,12 @@ Request validation (unknown session, bad path) still fails synchronously with an
 | `POST /sessions/{id}/comments` | `{ id?, snapshot_id, bar?, beat?, time_sec?, text, resolved? }` | `Comment`. With `id`: updates that comment (keeps author and time), e.g. to resolve it. |
 | `POST /sessions/{id}/crate` | `{ file_path, kind: "stem"\|"midi"\|"preset", name?, bpm?, start_bar?, length_bars?, source_track?, peaks? }` | `CrateItem` |
 | `GET /sessions/{id}/blobs/{hash}/path?name=<file name>&wait_secs=<n>` | | `{ path }`: a local copy for playback or drag-out, downloaded first if needed (waits up to `wait_secs`, default 30). Moved under `/sessions/{id}` because the session says which peers to download from. |
+| `GET /bindings` | | `[Binding]`: `{ binding_id, session_id, flp_path, created_at, updated_at }` |
+| `PUT /bindings/{binding_id}` | `{ session_id, flp_path }` | `ProjectStatus` (below). Creates or moves the binding and starts watching the `.flp`. |
+| `GET /bindings/{binding_id}` | | `ProjectStatus`, or `404 not_found` when this computer has no such binding |
+| `DELETE /bindings/{binding_id}` | | `204`; stops watching |
+| `GET /settings` | | `{ auto_prune_keep, auto_start, auto_start_supported, log_dir }` |
+| `PUT /settings` | `{ auto_prune_keep?, auto_start? }` | same as GET. `auto_prune_keep: 0` turns automatic pruning off. |
 | `GET /jobs` / `GET /jobs/{id}` | | `[JobInfo]` / `JobInfo` |
 | `POST /shutdown` | | `202`; the daemon stops cleanly |
 | `GET /events` | | WebSocket upgrade (below) |
@@ -274,14 +281,32 @@ Request validation (unknown session, bad path) still fails synchronously with an
 | `snapshot_received` | `session_id, snapshot_id, remote` | A snapshot record became readable here (`remote: true` = from a peer). Its files may still be downloading; the daemon starts fetching the newest version's files automatically. |
 | `comment_added` | `session_id, comment_id` | A comment was added or updated, here or by a peer |
 | `crate_item_added` | `session_id, item_id` | A crate item was added |
-| `peer_presence` | `session_id, node_id, display_name, online` | A collaborator connected or disconnected for a session |
+| `peer_presence` | `session_id, node_id, display_name, online, syncing` | A collaborator connected or disconnected, or this daemon started/stopped downloading from them (`syncing`). A peer that stops responding is shown offline after ~30 s (3 missed 10 s heartbeat checks). |
 | `job_updated` | `job: JobInfo` | A job started or finished |
 | `sessions_changed` | | A session was created, joined or rotated, or a joined session's name arrived: refresh `GET /sessions` |
 | `events_dropped` | `count` | This client fell behind and missed events: refresh everything |
-| `sync_progress` | `session_id, blob_hash, bytes_done, bytes_total` | *Reserved, not emitted yet* |
-| `flp_modified_on_disk` | `session_id, flp_path, diff_summary` | *Reserved for the project watcher (checklist 3.2), not emitted yet* |
+| `sync_progress` | `session_id, peer_node_id, files, bytes_done, finished` | Files are downloading (pull, sync, auto-prefetch, blob path). Sent when the source peer changes and at most every 250 ms; `finished: true` at the end. The total size isn't known in advance: show bytes and file count. |
+| `flp_modified_on_disk` | `session_id, binding_id, flp_path, diff_summary` | A bound `.flp` was saved (after 500 ms of quiet), or a push from it finished. `diff_summary` = unpushed changes; empty = nothing to push. |
 
 The usual client loop: connect the WebSocket first, then `GET` the state, then refresh the affected session whenever an event names it.
+
+**Project bindings (how a plugin instance finds its session).** The plugin never stores the session ID in the `.flp` (it is a read key, §7). Instead:
+1. The first time a project is linked, the plugin generates a random `binding_id` (a UUID: 8–64 characters of `A-Z a-z 0-9 - _`), saves it in its state (`getStateInformation`), and calls `PUT /bindings/{binding_id}` with the session and the project's `.flp` path.
+2. When the project is opened again, the plugin calls `GET /bindings/{binding_id}`. On this computer it gets the `ProjectStatus` back. On a collaborator's computer the daemon answers `404 not_found`, so the plugin offers "This project was linked to a FLint session on another computer. Join it?" and, after the user joins with a ticket, makes the same `PUT` there.
+3. While bound, the daemon watches the `.flp` (its folder, non-recursively, so FL's `Backup/` autosaves are ignored) and sends `flp_modified_on_disk` after each save.
+
+`ProjectStatus`:
+```json
+{ "binding": { "binding_id": "...", "session_id": "...", "flp_path": "C:\\Music\\Track\\track.flp", "created_at": 0, "updated_at": 0 },
+  "flp_exists": true,
+  "base_snapshot_id": "01J...",        // what a push would be based on (.flint record, else newest)
+  "latest_snapshot_id": "01J...",
+  "behind_latest": false,              // true: someone pushed after the base; a push starts a branch
+  "unpushed_changes": ["BPM: 124 → 128"],   // [] = nothing to push; null = see "error"
+  "error": null }
+```
+
+**Daemon files.** In the data folder: `daemon.json` (discovery), `daemon.lock` (held by the running daemon; `serve`, `seeder` and `session` commands refuse to start while another process holds it), `bindings.json`, `settings.json`, `profile.json`, and the P2P stores.
 
 ### 5.5 VST3 Audio Engine Design (`FLint.vst3`)
 - **Zero-latency transparent passthrough** in `processBlock()` — FLint never colors your mix.

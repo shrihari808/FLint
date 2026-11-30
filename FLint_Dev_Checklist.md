@@ -3,7 +3,7 @@
 
 > See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full system design, data model, IPC contract, security model (§7) and disk-usage model (§8).
 >
-> **Current version:** daemon `0.2.1` · **Last updated:** 2026-11-30 · **Current milestone:** M3 (daemon server) — API server done, project watcher (3.2) and lifecycle (3.3) next
+> **Current version:** daemon `0.2.1` · **Last updated:** 2026-11-30 · **Current milestone:** M4 (plugin MVP) — M3 done in code; presence and macOS login start still to be seen on real machines
 
 ---
 
@@ -24,7 +24,7 @@
 |---|---|---|---|
 | **M1** — Project intelligence | `.flp` parser, musical diff, plugin scanner | `inspect` / `diff` / `check` correct on real projects | ✅ Done (real-project checks pending, see 1.4) |
 | **M2** — P2P engine | Iroh sync, dedup, multi-writer, seeder, prune, rotate | Two-peer tests pass offline + over internet | ✅ Done in code; physical two-machine test pending |
-| **M3** — Daemon server | Background service, localhost API, file watcher, presence | Plugin-free end-to-end flow works through HTTP/WS only | 🔶 Exit check passes (`server_api` test); watcher (3.2) + auto-start/logs (3.3) left |
+| **M3** — Daemon server | Background service, localhost API, file watcher, presence | Plugin-free end-to-end flow works through HTTP/WS only | ✅ Done in code (all items; `server_api` tests). Presence heartbeat and macOS start-at-login still to be checked on real machines |
 | **M4** — Plugin MVP | Plugin connected to daemon: timeline, push/pull, diffs, warnings | Full push → pull loop from inside FL Studio, no UI stutter | 🔶 Done in code; FL Studio host verification (4.5) + 3.2 `/bindings` wiring pending |
 | **M5** — Audio previews | Bar-synced capture + in-plugin audition | Every push can carry a playable preview | 🔶 Done in code (FLAC + `-14 dBFS` A/B); FL Studio audio/dropout verification (5.3) pending |
 | **M8 + M9** — **V1.0** | Real-world testing, installers for Windows **and macOS**, GitHub Releases (9.4), CI, docs | A non-developer collaborator on either OS installs and syncs without help, including a Windows ↔ Mac session | ⬜ |
@@ -189,31 +189,32 @@
   - `GET /sessions/{id}/blobs/{hash}/path` (moved under the session, which says whom to download from)
   - `GET /jobs`, `GET /jobs/{id}`, `POST /shutdown`
 - [x] Long operations (push, pull, sync, join) return a job ID immediately; `job_updated` events report start and finish (with output or error)
-- [~] `WS /events`: `snapshot_received`, `comment_added`, `crate_item_added`, `peer_presence`, `job_updated`, `sessions_changed`, `events_dropped` are emitted. `sync_progress` (byte-level download progress) is defined but **not emitted yet**; `flp_modified_on_disk` waits for 3.2.
+- [x] `WS /events`: `snapshot_received`, `comment_added`, `crate_item_added`, `peer_presence` (with `syncing`), `job_updated`, `sessions_changed`, `events_dropped`, `sync_progress` (bytes + file count while downloading) and `flp_modified_on_disk` (3.2)
 
 ### 3.2 — Project Watcher & Local Cache
-- [ ] Watch bound project directories using the Rust `notify` crate (debounced ~500ms so mid-save writes aren't read half-written)
-- [ ] On `.flp` save, automatically re-parse and compute a live "unpushed diff preview" against the folder's base version + emit `flp_modified_on_disk`
-- [ ] Persist local bindings in SQLite (`flint.db` in the data folder): `binding_id → session_id → project folder` (see 4.1 for why the plugin stores a binding ID, not the session ID)
+- [x] Watch bound projects with `notify` (the `.flp`'s folder, non-recursive, so FL's `Backup/` autosaves are ignored), debounced 500 ms; paths matched case-insensitively on Windows/macOS and through symlinks (`/var` → `/private/var`)
+- [x] On `.flp` save, re-parse and compute the "unpushed changes" against the folder's base version (same parent/diff logic as push, shared in `flint-sync`), emit `flp_modified_on_disk`; also after a push from that file (then empty)
+- [x] Local bindings `binding_id → session_id + .flp path`: `GET/PUT/DELETE /bindings/{id}`, `GET /bindings` (contract in ARCHITECTURE §5.4). Stored in `bindings.json` (atomic writes) rather than SQLite: a handful of records, easy to inspect, no C dependency
 - [x] Auto-prefetch the newest snapshot's files when a collaborator pushes (so pulls are instant and survive the author going offline) *(M3, in `serve`)*
-- [ ] Run `prune` automatically with a configurable keep count (default: keep 20 versions' files)
+- [x] Run `prune` automatically after each push and each collaborator version (keep the newest 20 snapshots' files by default; `PUT /settings {"auto_prune_keep": N}`, 0 = off; saved in `settings.json`)
 
 ### 3.3 — Daemon Lifecycle
-- [~] Single instance: a second `serve` on the same data dir refuses to start if `daemon.json`'s port still answers (tested). Not yet an OS-level lock, so two daemons started at the same instant could still race.
-- [ ] Auto-start on login **without admin**: Windows per-user `HKCU\…\Run` entry (or Startup-folder shortcut); macOS per-user LaunchAgent plist in `~/Library/LaunchAgents` (`launchctl bootstrap gui/$UID`); opt-out in settings
-- [ ] Structured logs with rotation (`tracing-appender`): `%LOCALAPPDATA%\FLint\logs\` on Windows, `~/Library/Logs/FLint/` on macOS; `flint-daemon logs` prints the path
+- [x] Single instance: OS-level lock on `daemon.lock` (std `File::try_lock`, released by the OS on crash). A second `serve`, `seeder` or `session` command on the same data folder exits with "already running (pid, port)" instead of a database error
+- [x] Auto-start on login **without admin**: Windows `HKCU\…\Run` value `FLint`; macOS LaunchAgent `~/Library/LaunchAgents/dev.flint.daemon.plist` (RunAtLoad, no KeepAlive restart loop); Linux XDG autostart entry. `flint-daemon autostart enable|disable|status`, and `PUT /settings {"auto_start": bool}` for the plugin's Settings tab. Registry tested on Windows with a throwaway key; macOS plist written only (takes effect at next login) — **check on a real Mac login**
+- [x] Logs with daily rotation, 14 files kept (`tracing-appender`): `<data folder>\logs\` on Windows, `~/Library/Logs/FLint/` on macOS; FLint at INFO, dependencies at WARN; `flint-daemon logs` prints the folder
 - [x] Clean shutdown (`POST /shutdown` + Ctrl+C): closes WebSockets, stops background tasks, shuts down the node, removes `daemon.json` (tested)
 
 ### 3.4 — Live Presence *(moved from 2.2)*
 - [x] Turn `NeighborUp/Down` events into per-session presence state, mapping endpoint IDs to display names via `peers/*/env` (`online` in `GET /sessions/{id}/state`)
 - [x] Emit `peer_presence` events
-- [ ] Include "syncing" while a download from that peer is active
-- [ ] Heartbeat timeout so a peer that crashed shows offline within ~30 s
+- [x] `syncing` on `peer_presence` events and in `GET /sessions/{id}/state` while this daemon downloads from that peer (from the blob downloader's progress stream)
+- [x] Heartbeat: every 10 s each online peer's connection is checked (`Endpoint::remote_info`, active address); 3 misses in a row → shown offline (~30 s). **Not yet observed on two real machines**
 
 ### 3.5 — Tests
 - [x] Integration tests for every endpoint, the security checks, `daemon.json` and single-instance refusal (`crates/flint-daemon/tests/server_api.rs`, random port, `NetworkMode::LocalOnly`, runs offline)
 - [x] Two in-process daemons: create → join → push → `snapshot_received` on the other → pull → comment (`comment_added` back) → crate → blob path → sync → prune, all over HTTP + WebSocket
-- [ ] Presence is not asserted in tests yet (gossip neighbour timing on loopback); check it on two real machines (2.5)
+- [x] Bindings + save detection + settings end-to-end (`bindings_watch_saves_and_settings_work`), `sync_progress` in the two-daemon test; unit tests for the lock, auto-start entries, stores and watcher
+- [ ] Presence (online/offline/heartbeat) is not asserted in tests yet (gossip neighbour timing on loopback); check it on two real machines (2.5)
 
 ---
 
@@ -397,7 +398,7 @@
 
 | Version | Date | Highlights |
 |---|---|---|
-| *(unreleased)* | 2026-11-30 | M4 + M5 plugin implementation (pending FL Studio verification): lock-free `PluginProcessor` transport tracking & `bindingId` state, shared background HTTP/1.1 + WebSocket `DaemonClient`, dark DAW-native tabbed UI (Setup, branch-graph Timeline, Compatibility, Settings + AGPL About), lock-free `AudioCaptureEngine` (bar-synced FLAC + 96-bin peaks), and `-14 dBFS` loudness-matched A/B `AuditionPlayer` with clickable waveform strips. Earlier today: Licensing (plugin AGPL-3.0-or-later, daemon MIT), release plan (9.4), macOS V1.0 support + CI, and M3 `flint-daemon serve` API server |
+| *(unreleased)* | 2026-11-30 | M4 + M5 plugin implementation (pending FL Studio verification): lock-free `PluginProcessor` transport tracking & `bindingId` state, shared background HTTP/1.1 + WebSocket `DaemonClient`, dark DAW-native tabbed UI (Setup, branch-graph Timeline, Compatibility, Settings + AGPL About), lock-free `AudioCaptureEngine` (bar-synced FLAC + 96-bin peaks), and `-14 dBFS` loudness-matched A/B `AuditionPlayer` with clickable waveform strips. M3 complete in code: project bindings API + save watcher with live unpushed diff, auto-prune, settings API, OS-level instance lock, rotating log files, start at login (Windows/macOS/Linux), presence heartbeat + `syncing`, `sync_progress`. Earlier today: Licensing: plugin AGPL-3.0-or-later (JUCE AGPL option), daemon MIT; release plan (9.4). macOS is a V1.0 target: cross-OS sample paths, portable pulled file names, macOS zip junk ignored, macOS per-user plugin folders (AU), owner-only key/token files, AU + universal plugin build, Windows + macOS CI. M3 API server: `flint-daemon serve` (axum HTTP + WebSocket on 127.0.0.1), token/Origin/Host checks, `daemon.json` discovery, jobs, live events from P2P changes, presence, auto-prefetch, API contract in `flint_core::api` + ARCHITECTURE §5.4, two-daemon HTTP test |
 | 0.2.1 | 2026-11-25 | 16 review fixes: correct parents via `.flint` records, on-demand downloads, zip folder structure, missing-sample reports, sample-path rewrite, streaming ingest, GC + `prune`, read-only seeders, `rotate`, `--hide-ip`, arrangement + plugin-setting diffs, smarter channel/pattern matching, embedded-sample detection, FL plugin database scan, saved profile, pinned Iroh versions, offline tests |
 | 0.2.0 | 2026-11 | Direction C: Rust workspace, `.flp` parser + musical diff, VST scanner, Iroh sync engine, seeder, JUCE CMake migration |
 | 0.1 | 2026-11 | Node.js + Hypercore sidecar prototype (`sidecar/`, to be archived) |

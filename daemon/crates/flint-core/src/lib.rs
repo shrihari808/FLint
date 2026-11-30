@@ -252,6 +252,9 @@ pub enum DaemonEvent {
         node_id: String,
         display_name: String,
         online: bool,
+        /// This daemon is downloading files from the peer.
+        #[serde(default)]
+        syncing: bool,
     },
     /// A snapshot record is now readable on this machine (pushed here or synced from a peer).
     /// Its files may still be downloading; refresh `GET /sessions/{id}/state`.
@@ -262,12 +265,17 @@ pub enum DaemonEvent {
         #[serde(default)]
         remote: bool,
     },
-    /// Reserved: per-file download progress. Not emitted yet.
+    /// Files are downloading for a session (pull, sync, auto-prefetch, blob path). Sent when
+    /// the source peer changes and at most every 250 ms otherwise; `finished: true` once the
+    /// download ends. The total size isn't known in advance, so show bytes and file count.
     SyncProgress {
         session_id: String,
-        blob_hash: String,
+        /// Peer being downloaded from, if one is connected.
+        peer_node_id: Option<String>,
+        /// Files in this download.
+        files: usize,
         bytes_done: u64,
-        bytes_total: u64,
+        finished: bool,
     },
     /// A comment was added or updated (e.g. resolved).
     CommentAdded {
@@ -278,11 +286,14 @@ pub enum DaemonEvent {
         session_id: String,
         item_id: String,
     },
-    /// Reserved for the project watcher (checklist 3.2). Not emitted yet.
+    /// A bound `.flp` was saved. `diff_summary` = unpushed changes against the folder's base
+    /// version (empty: nothing to push). `GET /bindings/{binding_id}` has the full status.
     FlpModifiedOnDisk {
         session_id: String,
         flp_path: String,
         diff_summary: Vec<String>,
+        #[serde(default)]
+        binding_id: String,
     },
     /// A job started or finished. Carries the full job, including its output or error.
     JobUpdated { job: api::JobInfo },

@@ -1,8 +1,11 @@
 //! Library half of `flint-daemon`: the localhost API server and the helpers the CLI shares
 //! with it. The binary (`main.rs`) is a thin CLI on top.
 
+pub mod lifecycle;
 pub mod profile;
 pub mod server;
+pub mod store;
+pub mod watcher;
 
 use directories::ProjectDirs;
 use flint_core::PeerEnvironment;

@@ -87,6 +87,34 @@ pub enum PrefetchScope {
     All,
 }
 
+/// Result of [`SyncNode::preview_push`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushPreview {
+    /// Snapshot a push from this folder would be based on (`None`: it would be the first).
+    pub parent_id: Option<String>,
+    pub parent_source: ParentSource,
+    /// Newest snapshot in the session.
+    pub latest_snapshot_id: Option<String>,
+    /// Someone pushed after the parent: a push now would start a parallel branch.
+    pub behind_latest: bool,
+    /// Musical changes against the parent. Empty: nothing to push.
+    pub diff_summary: Vec<String>,
+}
+
+/// Progress of one file download, published on [`SyncNode::subscribe_transfers`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferProgress {
+    pub session_id: String,
+    /// Peer currently being downloaded from (endpoint ID), if any.
+    pub provider: Option<String>,
+    /// Number of files in this download.
+    pub files: usize,
+    /// Bytes received so far in this download.
+    pub bytes_done: u64,
+    /// The download ended (complete, failed or timed out).
+    pub finished: bool,
+}
+
 /// A session this machine has joined or created (see [`SyncNode::list_sessions`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalSession {
@@ -289,36 +317,13 @@ impl SyncNode {
         //    pulled from (or last pushed), unless told otherwise.
         let existing_snapshots = self.list_snapshots(session_id).await?;
         let latest_id = existing_snapshots.last().map(|s| s.id.clone());
-        let (parent_id, parent_source) = if let Some(explicit) = options.parent.clone() {
-            if !existing_snapshots.iter().any(|s| s.id == explicit) {
-                return Err(SyncError::SnapshotNotFound(explicit));
-            }
-            (Some(explicit), ParentSource::Explicit)
-        } else if let Some(rec) = read_workspace_record(&project_dir, session_id) {
-            (Some(rec.base_snapshot_id), ParentSource::Workspace)
-        } else if let Some(latest) = &latest_id {
-            (Some(latest.clone()), ParentSource::Latest)
-        } else {
-            (None, ParentSource::None)
-        };
-
-        let parent_snapshot = parent_id
-            .as_ref()
-            .and_then(|pid| existing_snapshots.iter().find(|s| &s.id == pid));
-        let diff_summary = match (&parent_id, parent_snapshot) {
-            (None, _) => vec![format!(
-                "Initial push ({} channels, {} patterns, {} samples)",
-                manifest.channels.len(),
-                manifest.patterns.len(),
-                manifest.samples.len()
-            )],
-            (Some(_), Some(parent)) => {
-                flint_flp::diff_manifests(&parent.manifest, &manifest).summary_lines
-            }
-            (Some(pid), None) => vec![format!(
-                "Based on snapshot {pid}, which has not synced to this machine yet — diff unavailable"
-            )],
-        };
+        let (parent_id, parent_source) = choose_parent(
+            &existing_snapshots,
+            options.parent.clone(),
+            &project_dir,
+            session_id,
+        )?;
+        let diff_summary = diff_against_parent(&existing_snapshots, parent_id.as_deref(), &manifest);
         let diverged_from_latest = matches!(
             (&parent_id, &latest_id),
             (Some(p), Some(l)) if p != l
@@ -379,6 +384,51 @@ impl SyncNode {
             diverged_from_latest,
             latest_snapshot_id: latest_id,
         })
+    }
+
+    /// What pushing `flp_path` right now would record, without pushing anything: the parent
+    /// it would be based on and the musical diff against it ("unpushed changes"). An empty
+    /// `diff_summary` with a parent means nothing has changed musically since that version.
+    pub async fn preview_push(
+        &self,
+        session_id: &str,
+        flp_path: &Path,
+    ) -> Result<PushPreview, SyncError> {
+        let manifest = flint_flp::parse_flp_path(flp_path)?;
+        let project_dir = flp_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let existing = self.list_snapshots(session_id).await?;
+        let latest_snapshot_id = existing.last().map(|s| s.id.clone());
+        let (parent_id, parent_source) = choose_parent(&existing, None, &project_dir, session_id)?;
+        let diff_summary = diff_against_parent(&existing, parent_id.as_deref(), &manifest);
+        Ok(PushPreview {
+            behind_latest: matches!((&parent_id, &latest_snapshot_id), (Some(p), Some(l)) if p != l),
+            parent_id,
+            parent_source,
+            latest_snapshot_id,
+            diff_summary,
+        })
+    }
+
+    /// True while this node has a connection in active use to `node_id` (directly or via a
+    /// relay). Used as a presence heartbeat: a peer that crashed stops being connected.
+    pub async fn is_peer_connected(&self, node_id: &str) -> bool {
+        let Ok(id) = EndpointId::from_str(node_id) else {
+            return false;
+        };
+        match self.endpoint.remote_info(id).await {
+            Some(info) => info
+                .addrs()
+                .any(|a| matches!(a.usage(), iroh::endpoint::TransportAddrUsage::Active)),
+            None => false,
+        }
+    }
+
+    /// Download progress of every file fetch this node makes (pull, sync, prefetch, blob path).
+    pub fn subscribe_transfers(&self) -> tokio::sync::broadcast::Receiver<TransferProgress> {
+        self.transfers.subscribe()
     }
 
     /// List all snapshots in chronological order (including concurrent multi-writer branches).
@@ -1055,7 +1105,15 @@ impl SyncNode {
             if !providers.is_empty() && !remaining.is_zero() {
                 let request = self.downloader.download(missing.clone(), providers);
                 // The download itself can fail or time out; we just re-check what arrived.
-                let _ = tokio::time::timeout(remaining, request).await;
+                let report = self.report_transfer(session_id, missing.len(), request);
+                let _ = tokio::time::timeout(remaining, report).await;
+                let _ = self.transfers.send(TransferProgress {
+                    session_id: session_id.to_string(),
+                    provider: None,
+                    files: missing.len(),
+                    bytes_done: 0,
+                    finished: true,
+                });
             }
             let mut still_missing = Vec::new();
             for hash in missing {
@@ -1075,6 +1133,52 @@ impl SyncNode {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         Ok(total_missing)
+    }
+
+    /// Drive a download to completion, publishing [`TransferProgress`] as it goes
+    /// (at most every 250 ms for byte counts, immediately when the provider changes).
+    async fn report_transfer(
+        &self,
+        session_id: &str,
+        files: usize,
+        request: iroh_blobs::api::downloader::DownloadProgress,
+    ) {
+        use iroh_blobs::api::downloader::DownloadProgressItem as Item;
+        let Ok(mut stream) = request.stream().await else {
+            return;
+        };
+        let mut provider: Option<String> = None;
+        let mut bytes_done = 0u64;
+        let mut last_sent: Option<std::time::Instant> = None;
+        while let Some(item) = stream.next().await {
+            let force = match item {
+                Item::TryProvider { id, .. } => {
+                    provider = Some(id.to_string());
+                    true
+                }
+                Item::ProviderFailed { .. } => {
+                    provider = None;
+                    true
+                }
+                Item::Progress(bytes) => {
+                    bytes_done = bytes;
+                    false
+                }
+                Item::PartComplete { .. } => true,
+                Item::Error(_) | Item::DownloadError => break,
+            };
+            let due = last_sent.is_none_or(|t| t.elapsed() >= Duration::from_millis(250));
+            if force || due {
+                last_sent = Some(std::time::Instant::now());
+                let _ = self.transfers.send(TransferProgress {
+                    session_id: session_id.to_string(),
+                    provider: provider.clone(),
+                    files,
+                    bytes_done,
+                    finished: false,
+                });
+            }
+        }
     }
 
     async fn tag_blob(&self, session_id: &str, hash: Hash) -> Result<(), SyncError> {
@@ -1425,6 +1529,55 @@ fn absolute(path: &Path) -> Result<PathBuf, SyncError> {
 
 fn basename(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// The parent of a push from `project_dir`: `explicit`, else the folder's `.flint` record,
+/// else the newest snapshot, else none (first push).
+fn choose_parent(
+    existing: &[Snapshot],
+    explicit: Option<String>,
+    project_dir: &Path,
+    session_id: &str,
+) -> Result<(Option<String>, ParentSource), SyncError> {
+    // Using "newest in the session" unconditionally was wrong whenever the pusher started
+    // from an older version: the diff then showed other people's work as reverted and the
+    // branch was hidden. The parent is the version this folder was pulled from (or last
+    // pushed), unless told otherwise.
+    if let Some(explicit) = explicit {
+        if !existing.iter().any(|s| s.id == explicit) {
+            return Err(SyncError::SnapshotNotFound(explicit));
+        }
+        return Ok((Some(explicit), ParentSource::Explicit));
+    }
+    if let Some(rec) = read_workspace_record(project_dir, session_id) {
+        return Ok((Some(rec.base_snapshot_id), ParentSource::Workspace));
+    }
+    Ok(match existing.last() {
+        Some(latest) => (Some(latest.id.clone()), ParentSource::Latest),
+        None => (None, ParentSource::None),
+    })
+}
+
+/// Human-readable musical diff of `manifest` against the parent snapshot.
+fn diff_against_parent(
+    existing: &[Snapshot],
+    parent_id: Option<&str>,
+    manifest: &ProjectManifest,
+) -> Vec<String> {
+    match parent_id {
+        None => vec![format!(
+            "Initial push ({} channels, {} patterns, {} samples)",
+            manifest.channels.len(),
+            manifest.patterns.len(),
+            manifest.samples.len()
+        )],
+        Some(pid) => match existing.iter().find(|s| s.id == pid) {
+            Some(parent) => flint_flp::diff_manifests(&parent.manifest, manifest).summary_lines,
+            None => vec![format!(
+                "Based on snapshot {pid}, which has not synced to this machine yet — diff unavailable"
+            )],
+        },
+    }
 }
 
 /// Find a sample referenced by a `.flp` on this machine.

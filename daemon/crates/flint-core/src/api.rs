@@ -169,6 +169,9 @@ pub struct PeerState {
     pub installed_plugin_count: usize,
     /// Connected to this daemon right now. Always true for `is_self`.
     pub online: bool,
+    /// This daemon is downloading files from the peer right now.
+    #[serde(default)]
+    pub syncing: bool,
     pub is_self: bool,
     /// When the peer last published its environment (unix seconds).
     pub updated_at: u64,
@@ -411,6 +414,84 @@ pub struct CrateRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobPathResponse {
     pub path: PathBuf,
+}
+
+// -----------------------------------------------------------------------------
+// Project bindings (plugin instance <-> session + project file on this machine)
+// -----------------------------------------------------------------------------
+
+/// A plugin instance's link to a session and a project file **on this machine**.
+///
+/// The plugin generates a random `binding_id` once and saves it in its state (inside the
+/// `.flp`). The session ID is never saved in the `.flp`, because it is a read key (see
+/// ARCHITECTURE §7). When the same `.flp` is opened on another computer, that daemon has no
+/// binding with this ID (`404 not_found`), so the plugin asks the user to join the session and
+/// then creates the binding there with the same ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Binding {
+    pub binding_id: String,
+    pub session_id: String,
+    /// Absolute path of the bound `.flp`. The daemon watches it for saves.
+    pub flp_path: PathBuf,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+/// `PUT /bindings/{binding_id}`: create or move a binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindingRequest {
+    pub session_id: String,
+    /// Absolute path of the project's `.flp`.
+    pub flp_path: PathBuf,
+}
+
+/// `GET /bindings/{binding_id}` and the response to `PUT`: the binding plus what a push from
+/// it would record right now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectStatus {
+    pub binding: Binding,
+    /// False when the `.flp` was moved or deleted.
+    pub flp_exists: bool,
+    /// Snapshot a push would be based on (the folder's `.flint` record, else the newest).
+    pub base_snapshot_id: Option<String>,
+    /// Newest snapshot in the session.
+    pub latest_snapshot_id: Option<String>,
+    /// Someone pushed after `base_snapshot_id`: a push now starts a parallel branch.
+    pub behind_latest: bool,
+    /// Musical changes in the saved `.flp` since `base_snapshot_id` ("unpushed changes").
+    /// Empty: nothing to push. `None`: could not be computed (see `error`).
+    pub unpushed_changes: Option<Vec<String>>,
+    /// Why `unpushed_changes` is missing (e.g. the `.flp` could not be parsed).
+    pub error: Option<String>,
+}
+
+// -----------------------------------------------------------------------------
+// Settings
+// -----------------------------------------------------------------------------
+
+/// `GET /settings` and the response to `PUT /settings`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonSettings {
+    /// After each push and each new version from a collaborator, keep the files of only the
+    /// newest N snapshots of that session on this machine (history is never deleted, and
+    /// older versions re-download on pull). `0` turns automatic pruning off. Default 20.
+    pub auto_prune_keep: usize,
+    /// Start the daemon when this user logs in (Windows: per-user Run entry; macOS: per-user
+    /// LaunchAgent). Reflects the actual OS state.
+    pub auto_start: bool,
+    /// False when auto-start can't be managed on this OS / install.
+    pub auto_start_supported: bool,
+    /// Folder holding the daemon's log files.
+    pub log_dir: PathBuf,
+}
+
+/// `PUT /settings`: change any subset of the settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsUpdate {
+    #[serde(default)]
+    pub auto_prune_keep: Option<usize>,
+    #[serde(default)]
+    pub auto_start: Option<bool>,
 }
 
 // -----------------------------------------------------------------------------

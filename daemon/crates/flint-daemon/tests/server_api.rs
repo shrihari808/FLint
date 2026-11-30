@@ -428,6 +428,12 @@ async fn two_daemons_push_pull_comment_over_http() {
     .await;
     assert_eq!(received["remote"], true);
     assert_eq!(received["session_id"], sid.as_str());
+    // B starts downloading the new version's files at once and reports progress.
+    let progress = wait_event(&mut events_b, 30, "sync_progress (finished)", |e| {
+        e["type"] == "sync_progress" && e["session_id"] == sid.as_str() && e["finished"] == true
+    })
+    .await;
+    assert!(progress["files"].as_u64().unwrap() >= 1, "{progress}");
 
     // B's view of the session.
     let (status, state) = cb.get(&format!("/sessions/{sid}/state")).await;
@@ -525,5 +531,144 @@ async fn two_daemons_push_pull_comment_over_http() {
 
     a.shutdown().await.expect("shutdown a");
     b.shutdown().await.expect("shutdown b");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bindings_watch_saves_and_settings_work() {
+    let base = temp_base("bindings");
+    let project = base.join("My Project");
+    std::fs::create_dir_all(project.join("Samples")).unwrap();
+    std::fs::write(project.join("Samples").join("Kick.wav"), b"RIFF_KICK").unwrap();
+    let flp = project.join("track.flp");
+    std::fs::write(&flp, build_test_flp(124_000, &[r"Samples\Kick.wav"])).unwrap();
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut config = ServerConfig::new(base.join("daemon"));
+    config.port = Some(0);
+    config.network = NetworkMode::LocalOnly;
+    config.write_info_file = false;
+    config.scan_plugins = false;
+    config.watch_debounce = Duration::from_millis(200);
+    // File-based start-at-login entry in a temp folder: works on every OS and never touches
+    // the real login items.
+    let autostart_file = base.join("autostart").join("flint-daemon.desktop");
+    config.autostart = Some(flint_daemon::lifecycle::Autostart {
+        target: flint_daemon::lifecycle::AutostartTarget::XdgDesktop {
+            file: autostart_file.clone(),
+        },
+        command: vec!["/x/flint-daemon".into(), "serve".into()],
+    });
+    let server = server::start(config).await.expect("start server");
+    let client = Client::new(&server);
+    let mut events = client.events().await;
+
+    let (_, created) = client.post("/sessions", json!({"name": "Bound"})).await;
+    let sid = created["session_id"].as_str().unwrap().to_string();
+    let id = "4f1c9a2e-7b3d-4e5f-9a1b-2c3d4e5f6a7b";
+    let path = format!("/bindings/{id}");
+
+    // Validation.
+    let (status, _) = client
+        .send(reqwest::Method::PUT, "/bindings/bad id!", json!({"session_id": sid, "flp_path": flp}))
+        .await;
+    assert_eq!(status, 400);
+    let (status, _) = client
+        .send(reqwest::Method::PUT, &path, json!({"session_id": sid, "flp_path": "track.flp"}))
+        .await;
+    assert_eq!(status, 400);
+    let wav = project.join("Samples").join("Kick.wav");
+    let (status, _) = client
+        .send(reqwest::Method::PUT, &path, json!({"session_id": sid, "flp_path": wav}))
+        .await;
+    assert_eq!(status, 400);
+    let (status, body) = client
+        .send(reqwest::Method::PUT, &path, json!({"session_id": "nope", "flp_path": flp}))
+        .await;
+    assert_eq!((status, body["code"].as_str()), (404, Some("session_not_found")));
+    let (status, body) = client.get(&path).await;
+    assert_eq!((status, body["code"].as_str()), (404, Some("not_found")));
+
+    // Bind: nothing pushed yet, so everything is unpushed.
+    let (status, bound) = client
+        .send(reqwest::Method::PUT, &path, json!({"session_id": sid, "flp_path": flp}))
+        .await;
+    assert_eq!(status, 200, "{bound}");
+    assert_eq!(bound["binding"]["binding_id"], id);
+    assert_eq!(bound["flp_exists"], true);
+    assert_eq!(bound["base_snapshot_id"], Value::Null);
+    assert!(bound["unpushed_changes"][0].as_str().unwrap().starts_with("Initial push"));
+    let (_, list) = client.get("/bindings").await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+
+    // Push: the bound project then has nothing to push.
+    let (_, accepted) = client
+        .post(&format!("/sessions/{sid}/push"), json!({"flp_path": flp, "note": "v1"}))
+        .await;
+    let job = client.wait_job(accepted["job_id"].as_str().unwrap(), 30).await;
+    assert_eq!(job.status, JobStatus::Succeeded, "{:?}", job.error);
+    let Some(JobOutput::Push(pushed)) = job.output else { panic!("no push output") };
+    let clean = wait_event(&mut events, 10, "flp_modified_on_disk after push", |e| {
+        e["type"] == "flp_modified_on_disk" && e["binding_id"] == id
+    })
+    .await;
+    assert_eq!(clean["diff_summary"], json!([]));
+    let (_, status_now) = client.get(&path).await;
+    assert_eq!(status_now["base_snapshot_id"], pushed.snapshot.id.as_str());
+    assert_eq!(status_now["unpushed_changes"], json!([]));
+
+    // "Ctrl+S" in FL Studio with a new tempo: the plugin hears about it without polling.
+    std::fs::write(&flp, build_test_flp(128_000, &[r"Samples\Kick.wav"])).unwrap();
+    let saved = wait_event(&mut events, 15, "flp_modified_on_disk after save", |e| {
+        e["type"] == "flp_modified_on_disk" && e["binding_id"] == id
+    })
+    .await;
+    assert_eq!(saved["session_id"], sid.as_str());
+    let lines: Vec<&str> = saved["diff_summary"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(lines.iter().any(|l| l.contains("BPM: 124 → 128")), "{lines:?}");
+
+    // Unbind.
+    let resp = reqwest::Client::new()
+        .delete(format!("http://{}{path}", server.addr))
+        .header(TOKEN_HEADER, &server.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 204);
+    let (status, _) = client.get(&path).await;
+    assert_eq!(status, 404);
+
+    // Settings.
+    let (status, settings) = client.get("/settings").await;
+    assert_eq!(status, 200);
+    assert_eq!(settings["auto_prune_keep"], 20);
+    assert_eq!(settings["auto_start"], false);
+    assert_eq!(settings["auto_start_supported"], true);
+    let (status, settings) = client
+        .send(
+            reqwest::Method::PUT,
+            "/settings",
+            json!({"auto_prune_keep": 3, "auto_start": true}),
+        )
+        .await;
+    assert_eq!(status, 200, "{settings}");
+    assert_eq!((settings["auto_prune_keep"].as_u64(), settings["auto_start"].as_bool()), (Some(3), Some(true)));
+    assert!(autostart_file.is_file());
+    let (_, settings) = client
+        .send(reqwest::Method::PUT, "/settings", json!({"auto_start": false}))
+        .await;
+    assert_eq!((settings["auto_prune_keep"].as_u64(), settings["auto_start"].as_bool()), (Some(3), Some(false)));
+    assert!(!autostart_file.exists());
+
+    server.shutdown().await.expect("shutdown");
+    // Bindings and settings survive a restart.
+    let saved_settings: Value =
+        serde_json::from_slice(&std::fs::read(base.join("daemon").join("settings.json")).unwrap()).unwrap();
+    assert_eq!(saved_settings["auto_prune_keep"], 3);
     let _ = std::fs::remove_dir_all(&base);
 }

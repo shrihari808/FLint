@@ -6,8 +6,9 @@ mod session;
 pub use node::{write_private_file, NetworkMode, NodeOptions, SyncNode};
 pub use session::{
     read_workspace_record, LocalSession, ParentSource, PrefetchReport, PrefetchScope,
-    PruneReport, PullOptions, PullResult, PushOptions, PushResult, RotateResult, SessionCreated,
-    SessionEvent, SessionMeta, ShareOptions, WorkspaceRecord, WORKSPACE_DIR,
+    PruneReport, PullOptions, PullResult, PushOptions, PushPreview, PushResult, RotateResult,
+    SessionCreated, SessionEvent, SessionMeta, ShareOptions, TransferProgress, WorkspaceRecord,
+    WORKSPACE_DIR,
 };
 
 use thiserror::Error;

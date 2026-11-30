@@ -56,6 +56,7 @@ pub struct SyncNode {
     pub(crate) docs: Docs,
     pub(crate) downloader: Downloader,
     pub(crate) network: NetworkMode,
+    pub(crate) transfers: tokio::sync::broadcast::Sender<crate::TransferProgress>,
     lookup: MemoryLookup,
     router: Router,
 }
@@ -138,6 +139,7 @@ impl SyncNode {
             docs,
             downloader,
             network: options.network,
+            transfers: tokio::sync::broadcast::channel(256).0,
             lookup,
             router,
         })

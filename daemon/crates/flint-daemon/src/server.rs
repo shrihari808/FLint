@@ -9,7 +9,10 @@
 //! the `X-FLint-Token` header, and rejects requests that carry a browser `Origin` header or a
 //! `Host` other than this loopback port (DNS-rebinding protection), so web pages can't use it.
 
+use crate::lifecycle::{Autostart, InstanceLock};
 use crate::profile::{load_profile, resolve_author, save_profile};
+use crate::store::{valid_binding_id, BindingStore, StoredSettings};
+use crate::watcher::ProjectWatcher;
 use crate::{local_peer_env, unix_now};
 use anyhow::Context;
 use axum::{
@@ -21,11 +24,12 @@ use axum::{
     http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
 use flint_core::api::{
-    ApiError, BlobPathResponse, CommentRequest, CrateRequest, CreateSessionRequest, DaemonInfo,
+    ApiError, Binding, BindingRequest, BlobPathResponse, DaemonSettings, ProjectStatus,
+    SettingsUpdate, CommentRequest, CrateRequest, CreateSessionRequest, DaemonInfo,
     ErrorCode, HealthResponse, JobAccepted, JobInfo, JobKind, JobOutput, JobStatus, JoinResult,
     JoinSessionRequest, JoinSessionResponse, PeerState, ProfileResponse, ProfileUpdate,
     PruneRequest, PullRequest, PushRequest, SessionCreated, SessionState, SessionSummary,
@@ -35,7 +39,7 @@ use flint_core::api::{
 use flint_core::{Comment, CrateItem, DaemonEvent};
 use flint_sync::{
     NetworkMode, NodeOptions, PrefetchScope, PullOptions, PushOptions, SessionEvent,
-    ShareOptions, SyncError, SyncNode,
+    ShareOptions, SyncError, SyncNode, TransferProgress,
 };
 use futures_lite::StreamExt;
 use serde::de::DeserializeOwned;
@@ -73,6 +77,15 @@ pub struct ServerConfig {
     pub scan_plugins: bool,
     /// Download the newest version's files as soon as a collaborator pushes it.
     pub auto_prefetch: bool,
+    /// Folder the log files are written to (reported by `GET /settings`).
+    pub log_dir: PathBuf,
+    /// How "start at login" is managed. `None`: not supported here.
+    pub autostart: Option<Autostart>,
+    /// Quiet time after the last change to a bound `.flp` before it is read (FL Studio
+    /// writes a project in several steps).
+    pub watch_debounce: Duration,
+    /// How often connected peers are checked; a peer missing 3 checks in a row is offline.
+    pub heartbeat_interval: Duration,
 }
 
 impl ServerConfig {
@@ -84,7 +97,17 @@ impl ServerConfig {
             write_info_file: true,
             scan_plugins: true,
             auto_prefetch: true,
+            log_dir: PathBuf::new(),
+            autostart: Autostart::for_current_user(),
+            watch_debounce: Duration::from_millis(500),
+            heartbeat_interval: Duration::from_secs(10),
         }
+        .with_default_log_dir()
+    }
+
+    fn with_default_log_dir(mut self) -> Self {
+        self.log_dir = self.data_dir.join("logs");
+        self
     }
 }
 
@@ -139,16 +162,8 @@ impl RunningServer {
 
 /// Start the P2P node and the HTTP server.
 pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
-    std::fs::create_dir_all(&config.data_dir)?;
-    if config.write_info_file {
-        if let Some(info) = running_daemon(&config.data_dir).await {
-            anyhow::bail!(
-                "flint-daemon is already running (pid {}, port {}). Stop it first with POST /shutdown.",
-                info.pid,
-                info.port
-            );
-        }
-    }
+    // One process per data folder; released by the OS even if this process crashes.
+    let lock = InstanceLock::acquire(&config.data_dir)?;
 
     let listener = bind_listener(config.port).await?;
     let addr = listener.local_addr()?;
@@ -171,6 +186,14 @@ pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
         Vec::new()
     };
 
+    let (watcher, saves) = match ProjectWatcher::new() {
+        Ok((w, rx)) => (Some(w), Some(rx)),
+        Err(err) => {
+            tracing::warn!("file watching unavailable, saves won't be detected: {err}");
+            (None, None)
+        }
+    };
+
     let token = random_token()?;
     let (events, _) = broadcast::channel(256);
     let (shutdown, _) = watch::channel(false);
@@ -189,7 +212,35 @@ pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
         watched: Mutex::new(HashSet::new()),
         presence: Mutex::new(HashMap::new()),
         tasks: Mutex::new(Vec::new()),
+        bindings: BindingStore::load(&config.data_dir),
+        settings: Mutex::new(StoredSettings::load(&config.data_dir)),
+        watcher,
+        last_saved: Mutex::new(HashMap::new()),
+        syncing: Mutex::new(HashMap::new()),
+        heartbeat_misses: Mutex::new(HashMap::new()),
+        autostart: config.autostart.clone(),
+        log_dir: config.log_dir.clone(),
+        _lock: lock,
     });
+
+    // Watch every bound project; report saves after a quiet period.
+    for binding in state.bindings.list() {
+        start_watching(&state, &binding);
+    }
+    if let Some(saves) = saves {
+        let st = state.clone();
+        let delay = config.watch_debounce;
+        spawn_task(&state, async move { debounce_saves(st, saves, delay).await });
+    }
+    // Presence heartbeat and download progress.
+    {
+        let st = state.clone();
+        let every = config.heartbeat_interval;
+        spawn_task(&state, async move { heartbeat(st, every).await });
+        let st = state.clone();
+        let transfers = state.node.subscribe_transfers();
+        spawn_task(&state, async move { forward_transfers(st, transfers).await });
+    }
 
     // Reconnect every session joined in an earlier run.
     match state.node.list_sessions().await {
@@ -261,17 +312,6 @@ async fn bind_listener(port: Option<u16>) -> anyhow::Result<TcpListener> {
     }
 }
 
-/// `daemon.json` of a daemon that is still accepting connections, if any.
-async fn running_daemon(data_dir: &FsPath) -> Option<DaemonInfo> {
-    let raw = std::fs::read(data_dir.join(DAEMON_INFO_FILE)).ok()?;
-    let info: DaemonInfo = serde_json::from_slice(&raw).ok()?;
-    let connect = tokio::net::TcpStream::connect(("127.0.0.1", info.port));
-    match tokio::time::timeout(Duration::from_millis(500), connect).await {
-        Ok(Ok(_)) => Some(info),
-        _ => None,
-    }
-}
-
 fn remove_info_file(data_dir: &FsPath, token: &str) {
     let path = data_dir.join(DAEMON_INFO_FILE);
     // Only remove our own file, never one a newer daemon wrote.
@@ -312,6 +352,21 @@ struct AppState {
     presence: Mutex<HashMap<String, HashSet<String>>>,
     /// Background tasks aborted at shutdown.
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    bindings: BindingStore,
+    settings: Mutex<StoredSettings>,
+    /// `None` if the OS file watcher couldn't start.
+    watcher: Option<ProjectWatcher>,
+    /// binding_id -> (size, modified time) of the `.flp` when last reported, to skip
+    /// notifications that don't change the file.
+    last_saved: Mutex<HashMap<String, (u64, Option<std::time::SystemTime>)>>,
+    /// session_id -> peers this daemon is downloading from right now.
+    syncing: Mutex<HashMap<String, HashSet<String>>>,
+    /// (session_id, node_id) -> consecutive heartbeat checks the peer was not connected.
+    heartbeat_misses: Mutex<HashMap<(String, String), u32>>,
+    autostart: Option<Autostart>,
+    log_dir: PathBuf,
+    /// Held for the life of the server: one daemon per data folder.
+    _lock: InstanceLock,
 }
 
 impl AppState {
@@ -334,6 +389,25 @@ impl AppState {
         if let Err(err) = self.node.publish_peer_env(session_id, &env).await {
             tracing::warn!("could not publish environment to {session_id}: {err}");
         }
+    }
+
+    fn is_syncing_from(&self, session_id: &str, node_id: &str) -> bool {
+        self.syncing
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .is_some_and(|set| set.contains(node_id))
+    }
+
+    async fn emit_presence(&self, session_id: &str, node_id: &str, online: bool) {
+        let display_name = self.display_name_of(session_id, node_id).await;
+        self.emit(DaemonEvent::PeerPresence {
+            session_id: session_id.to_string(),
+            node_id: node_id.to_string(),
+            display_name,
+            online,
+            syncing: self.is_syncing_from(session_id, node_id),
+        });
     }
 
     async fn display_name_of(&self, session_id: &str, node_id: &str) -> String {
@@ -487,25 +561,22 @@ async fn watch_session(state: &Arc<AppState>, session_id: &str) {
                         .entry(sid.clone())
                         .or_default()
                         .insert(node_id.clone());
-                    let display_name = st.display_name_of(&sid, &node_id).await;
-                    st.emit(DaemonEvent::PeerPresence {
-                        session_id: sid.clone(),
-                        node_id,
-                        display_name,
-                        online: true,
-                    });
+                    st.heartbeat_misses
+                        .lock()
+                        .unwrap()
+                        .remove(&(sid.clone(), node_id.clone()));
+                    st.emit_presence(&sid, &node_id, true).await;
                 }
                 SessionEvent::NeighborDown(node_id) => {
-                    if let Some(set) = st.presence.lock().unwrap().get_mut(&sid) {
-                        set.remove(&node_id);
+                    let was_online = st
+                        .presence
+                        .lock()
+                        .unwrap()
+                        .get_mut(&sid)
+                        .is_some_and(|set| set.remove(&node_id));
+                    if was_online {
+                        st.emit_presence(&sid, &node_id, false).await;
                     }
-                    let display_name = st.display_name_of(&sid, &node_id).await;
-                    st.emit(DaemonEvent::PeerPresence {
-                        session_id: sid.clone(),
-                        node_id,
-                        display_name,
-                        online: false,
-                    });
                 }
                 SessionEvent::SyncFinished => {}
             }
@@ -534,6 +605,7 @@ fn on_entry(state: &Arc<AppState>, session_id: &str, key: &str, remote: bool) {
                 if let Err(err) = st.node.prefetch(&sid, PrefetchScope::Latest, wait).await {
                     tracing::info!("auto-prefetch for {sid} incomplete: {err}");
                 }
+                schedule_prune(&st, &sid);
             });
         }
     } else if let Some(rest) = key.strip_prefix("comments/") {
@@ -693,6 +765,12 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/sessions/{id}/comments", post(comment))
         .route("/sessions/{id}/crate", post(add_crate))
         .route("/sessions/{id}/blobs/{hash}/path", get(blob_path))
+        .route("/bindings", get(list_bindings))
+        .route(
+            "/bindings/{binding_id}",
+            put(put_binding).get(get_binding).delete(delete_binding),
+        )
+        .route("/settings", get(get_settings).put(put_settings))
         .route("/jobs", get(list_jobs))
         .route("/jobs/{id}", get(get_job))
         .route("/events", get(events))
@@ -891,6 +969,7 @@ async fn session_state(
             fl_version: env.fl_version.clone(),
             installed_plugin_count: env.installed_plugins.len(),
             online: env.node_id == me || online.contains(&env.node_id),
+            syncing: state.is_syncing_from(&session_id, &env.node_id),
             is_self: env.node_id == me,
             updated_at: env.updated_at,
         })
@@ -902,6 +981,7 @@ async fn session_state(
             fl_version: None,
             installed_plugin_count: state.installed_plugins.len(),
             online: true,
+            syncing: false,
             is_self: true,
             updated_at: unix_now(),
         });
@@ -973,6 +1053,9 @@ async fn push(
             preview_peaks: req.preview_peaks,
         };
         let result = st.node.push_project(&sid, &req.flp_path, options).await?;
+        // The folder's base is now this version: bound plugins see "nothing to push".
+        report_project_status_for_file(&st, &req.flp_path).await;
+        schedule_prune(&st, &sid);
         Ok(JobOutput::Push(result))
     });
     Ok(Json(JobAccepted { job_id }))
@@ -1205,6 +1288,407 @@ async fn blob_path(
         .materialize_blob(&session_id, &hash, &cache_dir, &name, wait)
         .await?;
     Ok(Json(BlobPathResponse { path }))
+}
+
+// -----------------------------------------------------------------------------
+// Handlers: project bindings
+// -----------------------------------------------------------------------------
+
+async fn list_bindings(State(state): State<Arc<AppState>>) -> Json<Vec<Binding>> {
+    Json(state.bindings.list())
+}
+
+fn check_binding_id(binding_id: &str) -> Result<(), ApiErr> {
+    if valid_binding_id(binding_id) {
+        Ok(())
+    } else {
+        Err(ApiErr::bad_request(
+            "binding_id must be 8-64 characters of A-Z a-z 0-9 - _ (e.g. a UUID)",
+        ))
+    }
+}
+
+async fn put_binding(
+    State(state): State<Arc<AppState>>,
+    Path(binding_id): Path<String>,
+    ApiJson(req): ApiJson<BindingRequest>,
+) -> ApiResult<ProjectStatus> {
+    check_binding_id(&binding_id)?;
+    ensure_session(&state, &req.session_id).await?;
+    require_absolute_file(&req.flp_path, "flp_path")?;
+    let is_flp = req
+        .flp_path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("flp"));
+    if !is_flp {
+        return Err(ApiErr::bad_request("flp_path must be an FL Studio .flp file"));
+    }
+    let now = unix_now();
+    let created_at = state
+        .bindings
+        .get(&binding_id)
+        .map(|b| b.created_at)
+        .unwrap_or(now);
+    let binding = Binding {
+        binding_id: binding_id.clone(),
+        session_id: req.session_id,
+        flp_path: req.flp_path,
+        created_at,
+        updated_at: now,
+    };
+    state
+        .bindings
+        .upsert(binding.clone())
+        .map_err(|e| ApiErr::from(anyhow::Error::new(e).context("failed to save bindings.json")))?;
+    start_watching(&state, &binding);
+    Ok(Json(project_status(&state, binding).await))
+}
+
+async fn get_binding(
+    State(state): State<Arc<AppState>>,
+    Path(binding_id): Path<String>,
+) -> ApiResult<ProjectStatus> {
+    let binding = state.bindings.get(&binding_id).ok_or_else(|| {
+        ApiErr::not_found(format!(
+            "binding {binding_id} is not on this computer (the project may come from a \
+             collaborator: join the session, then PUT /bindings/{binding_id})"
+        ))
+    })?;
+    Ok(Json(project_status(&state, binding).await))
+}
+
+async fn delete_binding(
+    State(state): State<Arc<AppState>>,
+    Path(binding_id): Path<String>,
+) -> Result<StatusCode, ApiErr> {
+    let removed = state
+        .bindings
+        .remove(&binding_id)
+        .map_err(|e| ApiErr::from(anyhow::Error::new(e).context("failed to save bindings.json")))?;
+    if removed.is_none() {
+        return Err(ApiErr::not_found(format!("binding {binding_id} not found")));
+    }
+    if let Some(w) = &state.watcher {
+        w.unwatch(&binding_id);
+    }
+    state.last_saved.lock().unwrap().remove(&binding_id);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Watch a binding's `.flp` and remember its current size/time (so only real saves count).
+fn start_watching(state: &AppState, binding: &Binding) {
+    if let Some(w) = &state.watcher {
+        if let Err(err) = w.watch(&binding.binding_id, &binding.flp_path) {
+            tracing::warn!(
+                "cannot watch {} for binding {}: {err}",
+                binding.flp_path.display(),
+                binding.binding_id
+            );
+        }
+    }
+    state
+        .last_saved
+        .lock()
+        .unwrap()
+        .insert(binding.binding_id.clone(), file_stamp(&binding.flp_path));
+}
+
+fn file_stamp(path: &FsPath) -> (u64, Option<std::time::SystemTime>) {
+    match std::fs::metadata(path) {
+        Ok(m) => (m.len(), m.modified().ok()),
+        Err(_) => (0, None),
+    }
+}
+
+/// A binding plus what a push from it would record right now.
+async fn project_status(state: &AppState, binding: Binding) -> ProjectStatus {
+    let mut status = ProjectStatus {
+        flp_exists: binding.flp_path.is_file(),
+        binding,
+        base_snapshot_id: None,
+        latest_snapshot_id: None,
+        behind_latest: false,
+        unpushed_changes: None,
+        error: None,
+    };
+    if !status.flp_exists {
+        status.error = Some("the .flp is no longer at this path".to_string());
+        return status;
+    }
+    match state
+        .node
+        .preview_push(&status.binding.session_id, &status.binding.flp_path)
+        .await
+    {
+        Ok(preview) => {
+            status.base_snapshot_id = preview.parent_id;
+            status.latest_snapshot_id = preview.latest_snapshot_id;
+            status.behind_latest = preview.behind_latest;
+            status.unpushed_changes = Some(preview.diff_summary);
+        }
+        Err(err) => status.error = Some(err.to_string()),
+    }
+    status
+}
+
+/// Send `flp_modified_on_disk` for a binding with its current unpushed changes.
+async fn report_project_status(state: &AppState, binding: Binding) {
+    let status = project_status(state, binding).await;
+    let Some(changes) = status.unpushed_changes else {
+        if let Some(err) = status.error {
+            tracing::info!("{}: {err}", status.binding.flp_path.display());
+        }
+        return;
+    };
+    state.emit(DaemonEvent::FlpModifiedOnDisk {
+        session_id: status.binding.session_id,
+        flp_path: status.binding.flp_path.to_string_lossy().to_string(),
+        diff_summary: changes,
+        binding_id: status.binding.binding_id,
+    });
+}
+
+/// After a push from `flp_path`, refresh every binding of that file.
+async fn report_project_status_for_file(state: &AppState, flp_path: &FsPath) {
+    let ids = match &state.watcher {
+        Some(w) => w.bindings_for(flp_path),
+        None => state
+            .bindings
+            .list()
+            .into_iter()
+            .filter(|b| b.flp_path == flp_path)
+            .map(|b| b.binding_id)
+            .collect(),
+    };
+    for id in ids {
+        if let Some(binding) = state.bindings.get(&id) {
+            report_project_status(state, binding).await;
+        }
+    }
+}
+
+/// Collect file-change notifications and handle each bound `.flp` once it has been quiet for
+/// `delay`.
+async fn debounce_saves(
+    state: Arc<AppState>,
+    mut changes: tokio::sync::mpsc::UnboundedReceiver<PathBuf>,
+    delay: Duration,
+) {
+    let mut due: HashMap<String, tokio::time::Instant> = HashMap::new();
+    loop {
+        let next = due.values().min().copied();
+        tokio::select! {
+            changed = changes.recv() => {
+                let Some(path) = changed else { break };
+                if let Some(w) = &state.watcher {
+                    for id in w.bindings_for(&path) {
+                        due.insert(id, tokio::time::Instant::now() + delay);
+                    }
+                }
+            }
+            _ = async {
+                match next {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                let now = tokio::time::Instant::now();
+                let ready: Vec<String> =
+                    due.iter().filter(|(_, at)| **at <= now).map(|(id, _)| id.clone()).collect();
+                for id in ready {
+                    due.remove(&id);
+                    on_flp_saved(&state, &id).await;
+                }
+            }
+        }
+    }
+}
+
+async fn on_flp_saved(state: &AppState, binding_id: &str) {
+    let Some(binding) = state.bindings.get(binding_id) else {
+        return;
+    };
+    let stamp = file_stamp(&binding.flp_path);
+    if stamp.1.is_none() {
+        return; // deleted or mid-rename; a later event follows
+    }
+    let unchanged = state.last_saved.lock().unwrap().get(binding_id) == Some(&stamp);
+    if unchanged {
+        return;
+    }
+    state
+        .last_saved
+        .lock()
+        .unwrap()
+        .insert(binding_id.to_string(), stamp);
+    report_project_status(state, binding).await;
+}
+
+// -----------------------------------------------------------------------------
+// Handlers: settings
+// -----------------------------------------------------------------------------
+
+fn current_settings(state: &AppState) -> DaemonSettings {
+    DaemonSettings {
+        auto_prune_keep: state.settings.lock().unwrap().auto_prune_keep,
+        auto_start: state.autostart.as_ref().is_some_and(Autostart::is_enabled),
+        auto_start_supported: state.autostart.is_some(),
+        log_dir: state.log_dir.clone(),
+    }
+}
+
+async fn get_settings(State(state): State<Arc<AppState>>) -> Json<DaemonSettings> {
+    Json(current_settings(&state))
+}
+
+async fn put_settings(
+    State(state): State<Arc<AppState>>,
+    ApiJson(update): ApiJson<SettingsUpdate>,
+) -> ApiResult<DaemonSettings> {
+    if let Some(enable) = update.auto_start {
+        let Some(autostart) = &state.autostart else {
+            return Err(ApiErr::bad_request(
+                "starting at login can't be managed on this system",
+            ));
+        };
+        let result = if enable {
+            autostart.enable()
+        } else {
+            autostart.disable()
+        };
+        result.map_err(|e| {
+            ApiErr::from(anyhow::Error::new(e).context("failed to change start-at-login"))
+        })?;
+    }
+    if let Some(keep) = update.auto_prune_keep {
+        let mut settings = state.settings.lock().unwrap();
+        settings.auto_prune_keep = keep;
+        settings.save(&state.data_dir).map_err(|e| {
+            ApiErr::from(anyhow::Error::new(e).context("failed to save settings.json"))
+        })?;
+    }
+    Ok(Json(current_settings(&state)))
+}
+
+/// Keep only the newest N snapshots' files of a session on this machine (setting
+/// `auto_prune_keep`; 0 = off). History is never deleted.
+fn schedule_prune(state: &Arc<AppState>, session_id: &str) {
+    let keep = state.settings.lock().unwrap().auto_prune_keep;
+    if keep == 0 {
+        return;
+    }
+    let st = state.clone();
+    let sid = session_id.to_string();
+    spawn_task(state, async move {
+        match st.node.prune(&sid, keep, false).await {
+            Ok(r) if r.released_blobs > 0 => tracing::info!(
+                "auto-prune {sid}: released {} file(s) of {} older snapshot(s)",
+                r.released_blobs,
+                r.pruned_snapshots
+            ),
+            Ok(_) => {}
+            Err(err) => tracing::warn!("auto-prune {sid} failed: {err}"),
+        }
+    });
+}
+
+// -----------------------------------------------------------------------------
+// Presence heartbeat and download progress
+// -----------------------------------------------------------------------------
+
+/// Checks of an online peer that may fail in a row before it's shown offline.
+const HEARTBEAT_MISSES: u32 = 3;
+
+/// Every `every`, check that each peer shown online still has a live connection. A peer that
+/// crashed or lost its network never sends "goodbye"; after [`HEARTBEAT_MISSES`] failed checks
+/// it is shown offline.
+async fn heartbeat(state: Arc<AppState>, every: Duration) {
+    let mut ticker = tokio::time::interval(every);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        let online: Vec<(String, String)> = state
+            .presence
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|(sid, peers)| peers.iter().map(move |p| (sid.clone(), p.clone())))
+            .collect();
+        for (sid, node_id) in online {
+            let key = (sid.clone(), node_id.clone());
+            if state.node.is_peer_connected(&node_id).await {
+                state.heartbeat_misses.lock().unwrap().remove(&key);
+                continue;
+            }
+            let misses = {
+                let mut map = state.heartbeat_misses.lock().unwrap();
+                let m = map.entry(key.clone()).or_insert(0);
+                *m += 1;
+                *m
+            };
+            if misses >= HEARTBEAT_MISSES {
+                state.heartbeat_misses.lock().unwrap().remove(&key);
+                let removed = state
+                    .presence
+                    .lock()
+                    .unwrap()
+                    .get_mut(&sid)
+                    .is_some_and(|set| set.remove(&node_id));
+                if removed {
+                    tracing::info!("{node_id} stopped responding in {sid}; shown offline");
+                    state.emit_presence(&sid, &node_id, false).await;
+                }
+            }
+        }
+    }
+}
+
+/// Turn the node's download progress into `sync_progress` events and the per-peer
+/// `syncing` flag.
+async fn forward_transfers(
+    state: Arc<AppState>,
+    mut transfers: broadcast::Receiver<TransferProgress>,
+) {
+    loop {
+        let progress = match transfers.recv().await {
+            Ok(p) => p,
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => break,
+        };
+        state.emit(DaemonEvent::SyncProgress {
+            session_id: progress.session_id.clone(),
+            peer_node_id: progress.provider.clone(),
+            files: progress.files,
+            bytes_done: progress.bytes_done,
+            finished: progress.finished,
+        });
+        // Which peer (if any) we're downloading from now, and what changed.
+        let now: HashSet<String> = match (&progress.provider, progress.finished) {
+            (Some(p), false) => HashSet::from([p.clone()]),
+            _ => HashSet::new(),
+        };
+        let before = {
+            let mut map = state.syncing.lock().unwrap();
+            let before = map.get(&progress.session_id).cloned().unwrap_or_default();
+            if now.is_empty() {
+                map.remove(&progress.session_id);
+            } else {
+                map.insert(progress.session_id.clone(), now.clone());
+            }
+            before
+        };
+        for node_id in before.symmetric_difference(&now) {
+            let online = state
+                .presence
+                .lock()
+                .unwrap()
+                .get(&progress.session_id)
+                .is_some_and(|set| set.contains(node_id));
+            state
+                .emit_presence(&progress.session_id, node_id, online)
+                .await;
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
