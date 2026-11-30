@@ -5,36 +5,220 @@
 // version 3 of the License, or (at your option) any later version. It is distributed WITHOUT
 // ANY WARRANTY; see plugin/LICENSE for the full licence.
 
-/*
-  ==============================================================================
-
-    This file contains the basic framework code for a JUCE plugin editor.
-
-  ==============================================================================
-*/
-
 #pragma once
 
 #include <JuceHeader.h>
 #include "PluginProcessor.h"
+#include "FLintLookAndFeel.h"
+#include "TimelineView.h"
+#include <memory>
+#include <optional>
+#include <vector>
 
-//==============================================================================
-/**
-*/
-class FLintAudioProcessorEditor  : public juce::AudioProcessorEditor
+class FLintAudioProcessorEditor  : public juce::AudioProcessorEditor,
+                                   public flint::DaemonClient::Listener,
+                                   public juce::ChangeListener,
+                                   private juce::Timer
 {
 public:
-    FLintAudioProcessorEditor (FLintAudioProcessor&);
+    explicit FLintAudioProcessorEditor (FLintAudioProcessor&);
     ~FLintAudioProcessorEditor() override;
 
-    //==============================================================================
     void paint (juce::Graphics&) override;
     void resized() override;
 
+    // flint::DaemonClient::Listener
+    void daemonConnectionChanged (flint::DaemonClient::ConnectionState state, const juce::String& detail) override;
+    void daemonEventReceived (const flint::DaemonEvent& event) override;
+
+    // juce::ChangeListener (processor binding/role state changes)
+    void changeListenerCallback (juce::ChangeBroadcaster* source) override;
+
 private:
-    // This reference is provided as a quick way for your editor to
-    // access the processor object that created it.
+    void timerCallback() override;
+
+    // Data refresh & actions
+    void refreshAllFromDaemon();
+    void refreshSessionState();
+    void refreshSessionsList();
+    void refreshProfile();
+
+    void handleCreateSession();
+    void handleJoinSession();
+    void handleBindExistingSession();
+    void handlePush();
+    void handlePull (const flint::SnapshotInfo& snap, bool continueFromHere);
+    void handleSync (bool all);
+    void handlePrune (bool dryRun);
+    void handleShare (bool readOnly);
+    void handleRotate();
+    void handleSaveProfile();
+
+    void updateHeaderAndVisibility();
+    void updateTimelineView();
+    void updateCompatibilityView();
+    void setToast (const juce::String& message, juce::Colour accent, bool showPullButtons = false);
+    void clearToast();
+    juce::String readWorkspaceBaseSnapshotId (const juce::String& flpPath, const juce::String& sessionId) const;
+
+    // -------------------------------------------------------------------------
+    // Inner panels
+    // -------------------------------------------------------------------------
+    class PresenceStrip : public juce::Component
+    {
+    public:
+        void setPeers (const std::vector<flint::PeerState>& p) { peers = p; repaint(); }
+        void paint (juce::Graphics& g) override;
+    private:
+        std::vector<flint::PeerState> peers;
+    };
+
+    class CompatibilityContent : public juce::Component
+    {
+    public:
+        void setReports (const std::vector<flint::CompatibilityReport>& r, bool hasSnapshots, int peerCount);
+        void updateHeightForWidth (int width);
+        void paint (juce::Graphics& g) override;
+    private:
+        std::vector<flint::CompatibilityReport> reports;
+        bool sessionHasSnapshots = false;
+        int totalPeers = 0;
+    };
+
+    class SetupCardBackdrop : public juce::Component
+    {
+    public:
+        void paint (juce::Graphics& g) override;
+    };
+
+    class SettingsCardBackdrop : public juce::Component
+    {
+    public:
+        juce::String daemonVersionText;
+        void paint (juce::Graphics& g) override;
+    };
+
+    class UnpushedBanner : public juce::Component
+    {
+    public:
+        juce::StringArray lines;
+        void paint (juce::Graphics& g) override;
+    };
+
+    // -------------------------------------------------------------------------
+    // Core state
+    // -------------------------------------------------------------------------
     FLintAudioProcessor& audioProcessor;
+    flint::FLintLookAndFeel lookAndFeel;
+    juce::Component::SafePointer<FLintAudioProcessorEditor> safeThis { this };
+
+    flint::DaemonClient::ConnectionState connState = flint::DaemonClient::ConnectionState::Disconnected;
+    juce::String connDetail;
+    flint::ProfileInfo profile;
+    std::vector<flint::SessionSummary> availableSessions;
+    std::optional<flint::SessionState> sessionState;
+
+    // Live unpushed diff (populated by flp_modified_on_disk WS events)
+    juce::StringArray unpushedDiffLines;
+
+    // Explicit base override (Checklist 4.4)
+    juce::String explicitParentId;
+
+    // Job tracking
+    juce::String activeJobId;
+    juce::String activeJobKind;
+    bool pendingContinueOnPull = false;
+
+    // Toast / Post-pull action state
+    juce::String toastMessage;
+    juce::Colour toastColour = flint::palette::accent;
+    bool toastVisible = false;
+    bool toastHasPullActions = false;
+    juce::String lastPulledFlpPath;
+    juce::String lastPulledDir;
+
+    // Active async file chooser (must outlive launchAsync)
+    std::unique_ptr<juce::FileChooser> fileChooser;
+
+    // -------------------------------------------------------------------------
+    // Header widgets
+    // -------------------------------------------------------------------------
+    juce::TextButton roleButton      { "Master" };
+    juce::TextButton retryConnButton { "Retry" };
+    juce::TextButton copyTicketBtn   { "Copy Ticket" };
+    juce::TextButton unlinkBtn       { "Switch" };
+    PresenceStrip presenceStrip;
+
+    // Toast / Foreign-binding banner actions
+    juce::TextButton openInFlBtn     { "Open in FL Studio" };
+    juce::TextButton showInFolderBtn { "Show in Folder" };
+    juce::TextButton dismissToastBtn { "x" };
+    juce::TextButton foreignJoinBtn  { "Join Session" };
+    juce::TextButton foreignDismissBtn { "New Binding" };
+    bool foreignBannerDismissed = false;
+
+    // -------------------------------------------------------------------------
+    // Session Setup Panel (unbound)
+    // -------------------------------------------------------------------------
+    juce::Viewport setupViewport;
+    SetupCardBackdrop setupContent;
+
+    juce::TextEditor createNameEditor;
+    juce::TextEditor createFlpEditor;
+    juce::TextButton createBrowseBtn { "Browse..." };
+    juce::TextButton createSubmitBtn { "Create & Bind Session" };
+
+    juce::TextEditor joinTicketEditor;
+    juce::TextEditor joinFolderEditor;
+    juce::TextButton joinBrowseBtn { "Browse..." };
+    juce::TextButton joinSubmitBtn { "Join Session" };
+
+    juce::ComboBox existingSessionBox;
+    juce::TextEditor existingFlpEditor;
+    juce::TextButton existingBrowseBtn { "Browse..." };
+    juce::TextButton existingBindBtn   { "Bind Session" };
+
+    // -------------------------------------------------------------------------
+    // Main Tabbed Workspace (bound)
+    // -------------------------------------------------------------------------
+    juce::TabbedComponent tabs { juce::TabbedButtonBar::TabsAtTop };
+
+    // Tab 1: Timeline
+    juce::Component timelineTab;
+    juce::TextEditor flpPathEditor;
+    juce::TextButton flpBrowseBtn    { "Browse..." };
+    UnpushedBanner unpushedBanner;
+    juce::TextEditor pushNoteEditor;
+    juce::TextButton clearBaseBtn    { "Clear base" };
+    juce::TextButton pushBtn         { "Push" };
+    juce::Viewport timelineViewport;
+    flint::TimelineListComponent timelineList;
+
+    // Tab 2: Compatibility
+    juce::Component compatTab;
+    juce::Viewport compatViewport;
+    CompatibilityContent compatContent;
+
+    // Tab 3: Settings & About
+    juce::Component settingsTab;
+    juce::Viewport settingsViewport;
+    SettingsCardBackdrop settingsContent;
+
+    juce::TextEditor displayNameEditor;
+    juce::TextButton saveNameBtn     { "Save Name" };
+
+    juce::TextButton syncLatestBtn   { "Sync Latest" };
+    juce::TextButton syncAllBtn      { "Sync All" };
+    juce::TextEditor pruneKeepEditor;
+    juce::TextButton pruneDryBtn     { "Dry Run" };
+    juce::TextButton pruneNowBtn     { "Prune Old Blobs" };
+
+    juce::ToggleButton hideIpToggle  { "Hide my IP addresses in shared tickets" };
+    juce::TextButton shareWriteBtn   { "Copy Write Ticket" };
+    juce::TextButton shareReadBtn    { "Copy Read-Only Ticket (Seeder)" };
+    juce::TextButton rotateBtn       { "Rotate Session..." };
+
+    juce::TextButton sourceLinkBtn   { "View Source on GitHub" };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (FLintAudioProcessorEditor)
 };

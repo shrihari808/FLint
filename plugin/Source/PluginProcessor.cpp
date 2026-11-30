@@ -5,14 +5,6 @@
 // version 3 of the License, or (at your option) any later version. It is distributed WITHOUT
 // ANY WARRANTY; see plugin/LICENSE for the full licence.
 
-/*
-  ==============================================================================
-
-    This file contains the basic framework code for a JUCE plugin processor.
-
-  ==============================================================================
-*/
-
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 
@@ -31,9 +23,7 @@ FLintAudioProcessor::FLintAudioProcessor()
 {
 }
 
-FLintAudioProcessor::~FLintAudioProcessor()
-{
-}
+FLintAudioProcessor::~FLintAudioProcessor() = default;
 
 //==============================================================================
 const juce::String FLintAudioProcessor::getName() const
@@ -73,42 +63,15 @@ double FLintAudioProcessor::getTailLengthSeconds() const
     return 0.0;
 }
 
-int FLintAudioProcessor::getNumPrograms()
-{
-    return 1;   // NB: some hosts don't cope very well if you tell them there are 0 programs,
-                // so this should be at least 1, even if you're not really implementing programs.
-}
-
-int FLintAudioProcessor::getCurrentProgram()
-{
-    return 0;
-}
-
-void FLintAudioProcessor::setCurrentProgram (int index)
-{
-}
-
-const juce::String FLintAudioProcessor::getProgramName (int index)
-{
-    return {};
-}
-
-void FLintAudioProcessor::changeProgramName (int index, const juce::String& newName)
-{
-}
+int FLintAudioProcessor::getNumPrograms()         { return 1; }
+int FLintAudioProcessor::getCurrentProgram()      { return 0; }
+void FLintAudioProcessor::setCurrentProgram (int) {}
+const juce::String FLintAudioProcessor::getProgramName (int) { return {}; }
+void FLintAudioProcessor::changeProgramName (int, const juce::String&) {}
 
 //==============================================================================
-void FLintAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
-{
-    // Use this method as the place to do any pre-playback
-    // initialisation that you need..
-}
-
-void FLintAudioProcessor::releaseResources()
-{
-    // When playback stops, you can use this as an opportunity to free up any
-    // spare memory, etc.
-}
+void FLintAudioProcessor::prepareToPlay (double, int) {}
+void FLintAudioProcessor::releaseResources() {}
 
 #ifndef JucePlugin_PreferredChannelConfigurations
 bool FLintAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
@@ -117,15 +80,10 @@ bool FLintAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) co
     juce::ignoreUnused (layouts);
     return true;
   #else
-    // This is the place where you check if the layout is supported.
-    // In this template code we only support mono or stereo.
-    // Some plugin hosts, such as certain GarageBand versions, will only
-    // load plugins that support stereo bus layouts.
     if (layouts.getMainOutputChannelSet() != juce::AudioChannelSet::mono()
      && layouts.getMainOutputChannelSet() != juce::AudioChannelSet::stereo())
         return false;
 
-    // This checks if the input layout matches the output layout
    #if ! JucePlugin_IsSynth
     if (layouts.getMainOutputChannelSet() != layouts.getMainInputChannelSet())
         return false;
@@ -138,38 +96,69 @@ bool FLintAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) co
 
 void FLintAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
 {
+    juce::ignoreUnused (midiMessages);
     juce::ScopedNoDenormals noDenormals;
-    auto totalNumInputChannels  = getTotalNumInputChannels();
-    auto totalNumOutputChannels = getTotalNumOutputChannels();
 
-    // In case we have more outputs than inputs, this code clears any output
-    // channels that didn't contain input data, (because these aren't
-    // guaranteed to be empty - they may contain garbage).
-    // This is here to avoid people getting screaming feedback
-    // when they first compile a plugin, but obviously you don't need to keep
-    // this code if your algorithm always overwrites all the output channels.
+    // Transparent, allocation-free passthrough: only clear any extra output channels.
+    const auto totalNumInputChannels  = getTotalNumInputChannels();
+    const auto totalNumOutputChannels = getTotalNumOutputChannels();
     for (auto i = totalNumInputChannels; i < totalNumOutputChannels; ++i)
         buffer.clear (i, 0, buffer.getNumSamples());
 
-    // This is the place where you'd normally do the guts of your plugin's
-    // audio processing...
-    // Make sure to reset the state if your inner loop is processing
-    // the samples and the outer loop is handling the channels.
-    // Alternatively, you can process the samples with the channels
-    // interleaved by keeping the same state.
-    for (int channel = 0; channel < totalNumInputChannels; ++channel)
+    // Lock-free transport tracking from the DAW playhead.
+    if (auto* ph = getPlayHead())
     {
-        auto* channelData = buffer.getWritePointer (channel);
+        if (auto pos = ph->getPosition())
+        {
+            transport.hasValidPosition.store (true, std::memory_order_relaxed);
+            transport.isPlaying.store (pos->getIsPlaying(), std::memory_order_relaxed);
 
-        // ..do something to the data...
+            if (auto bpm = pos->getBpm())
+                transport.bpm.store (*bpm, std::memory_order_relaxed);
+
+            int num = 4;
+            int den = 4;
+            if (auto ts = pos->getTimeSignature())
+            {
+                num = juce::jmax (1, ts->numerator);
+                den = juce::jmax (1, ts->denominator);
+                transport.timeSigNum.store (num, std::memory_order_relaxed);
+                transport.timeSigDen.store (den, std::memory_order_relaxed);
+            }
+
+            if (auto ppq = pos->getPpqPosition())
+            {
+                transport.ppqPosition.store (*ppq, std::memory_order_relaxed);
+
+                int barNum = 1;
+                if (auto barCount = pos->getBarCount())
+                    barNum = (int) *barCount + 1;
+                else
+                {
+                    const double quartersPerBar = (double) num * (4.0 / (double) den);
+                    if (quartersPerBar > 0.0 && *ppq >= 0.0)
+                        barNum = (int) (*ppq / quartersPerBar) + 1;
+                }
+                transport.bar.store (juce::jmax (1, barNum), std::memory_order_relaxed);
+
+                double beatInBar = 1.0;
+                if (auto barStart = pos->getPpqPositionOfLastBarStart())
+                {
+                    const double beatScale = (double) den / 4.0;
+                    beatInBar = juce::jmax (0.0, (*ppq - *barStart) * beatScale) + 1.0;
+                }
+                transport.beat.store (beatInBar, std::memory_order_relaxed);
+            }
+        }
+        else
+        {
+            transport.hasValidPosition.store (false, std::memory_order_relaxed);
+        }
     }
 }
 
 //==============================================================================
-bool FLintAudioProcessor::hasEditor() const
-{
-    return true; // (change this to false if you choose to not supply an editor)
-}
+bool FLintAudioProcessor::hasEditor() const { return true; }
 
 juce::AudioProcessorEditor* FLintAudioProcessor::createEditor()
 {
@@ -177,21 +166,142 @@ juce::AudioProcessorEditor* FLintAudioProcessor::createEditor()
 }
 
 //==============================================================================
+// Persists ONLY a random local binding ID + plugin role inside the .flp.
+// Never persists the session_id (which is a read key per ARCHITECTURE.md §7).
 void FLintAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
-    // You should use this method to store your parameters in the memory block.
-    // You could do that either as raw data, or use the XML or ValueTree classes
-    // as intermediaries to make it easy to save and load complex data.
+    juce::String id;
+    PluginRole role;
+    {
+        const juce::ScopedLock sl (bindingLock);
+        id   = bindingId;
+        role = pluginRole;
+    }
+
+    juce::XmlElement xml ("FLintState");
+    xml.setAttribute ("version", 1);
+    xml.setAttribute ("bindingId", id);
+    xml.setAttribute ("role", role == PluginRole::Track ? "track" : "master");
+    copyXmlToBinary (xml, destData);
 }
 
 void FLintAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
 {
-    // You should use this method to restore your parameters from this memory block,
-    // whose contents will have been created by the getStateInformation() call.
+    if (data == nullptr || sizeInBytes <= 0)
+        return;
+
+    auto xml = getXmlFromBinary (data, sizeInBytes);
+    if (xml == nullptr || ! xml->hasTagName ("FLintState"))
+        return;
+
+    const auto restoredId   = xml->getStringAttribute ("bindingId");
+    const auto roleStr      = xml->getStringAttribute ("role", "master");
+    const auto restoredRole = (roleStr == "track") ? PluginRole::Track : PluginRole::Master;
+
+    {
+        const juce::ScopedLock sl (bindingLock);
+        bindingId  = restoredId;
+        pluginRole = restoredRole;
+    }
+
+    sendChangeMessage();
 }
 
 //==============================================================================
-// This creates new instances of the plugin..
+FLintAudioProcessor::TransportSnapshot FLintAudioProcessor::getTransportSnapshot() const
+{
+    TransportSnapshot s;
+    s.bpm              = transport.bpm.load (std::memory_order_relaxed);
+    s.timeSigNum       = transport.timeSigNum.load (std::memory_order_relaxed);
+    s.timeSigDen       = transport.timeSigDen.load (std::memory_order_relaxed);
+    s.bar              = transport.bar.load (std::memory_order_relaxed);
+    s.beat             = transport.beat.load (std::memory_order_relaxed);
+    s.ppqPosition      = transport.ppqPosition.load (std::memory_order_relaxed);
+    s.isPlaying        = transport.isPlaying.load (std::memory_order_relaxed);
+    s.hasValidPosition = transport.hasValidPosition.load (std::memory_order_relaxed);
+    return s;
+}
+
+FLintAudioProcessor::PluginRole FLintAudioProcessor::getPluginRole() const
+{
+    const juce::ScopedLock sl (bindingLock);
+    return pluginRole;
+}
+
+void FLintAudioProcessor::setPluginRole (PluginRole role)
+{
+    {
+        const juce::ScopedLock sl (bindingLock);
+        pluginRole = role;
+    }
+    sendChangeMessage();
+}
+
+juce::String FLintAudioProcessor::getBindingId() const
+{
+    const juce::ScopedLock sl (bindingLock);
+    return bindingId;
+}
+
+std::optional<flint::LocalBinding> FLintAudioProcessor::getLocalBinding() const
+{
+    auto id = getBindingId();
+    if (id.isEmpty())
+        return std::nullopt;
+    return flint::LocalBindingsStore::find (id);
+}
+
+bool FLintAudioProcessor::isForeignBinding() const
+{
+    auto id = getBindingId();
+    return id.isNotEmpty() && ! flint::LocalBindingsStore::find (id).has_value();
+}
+
+void FLintAudioProcessor::bindSession (const juce::String& sessionId,
+                                       const juce::String& flpPath,
+                                       const juce::String& pullOutDir)
+{
+    juce::String id;
+    {
+        const juce::ScopedLock sl (bindingLock);
+        if (bindingId.isEmpty())
+            bindingId = flint::generateRandomHexId (16);
+        id = bindingId;
+    }
+
+    flint::LocalBinding b;
+    b.bindingId  = id;
+    b.sessionId  = sessionId;
+    b.flpPath    = flpPath;
+    b.pullOutDir = pullOutDir;
+    flint::LocalBindingsStore::save (b);
+    sendChangeMessage();
+}
+
+void FLintAudioProcessor::updateBoundFlpPath (const juce::String& flpPath)
+{
+    auto existing = getLocalBinding();
+    if (! existing.has_value())
+        return;
+    existing->flpPath = flpPath;
+    flint::LocalBindingsStore::save (*existing);
+    sendChangeMessage();
+}
+
+void FLintAudioProcessor::unbindSession()
+{
+    juce::String oldId;
+    {
+        const juce::ScopedLock sl (bindingLock);
+        oldId = bindingId;
+        bindingId.clear();
+    }
+    if (oldId.isNotEmpty())
+        flint::LocalBindingsStore::remove (oldId);
+    sendChangeMessage();
+}
+
+//==============================================================================
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
 {
     return new FLintAudioProcessor();

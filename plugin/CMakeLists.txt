@@ -59,6 +59,11 @@ juce_generate_juce_header(FLint)
 
 target_sources(FLint
     PRIVATE
+        Source/DaemonTypes.h
+        Source/DaemonClient.h
+        Source/DaemonClient.cpp
+        Source/FLintLookAndFeel.h
+        Source/TimelineView.h
         Source/PluginProcessor.cpp
         Source/PluginProcessor.h
         Source/PluginEditor.cpp

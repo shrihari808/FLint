@@ -5,25 +5,35 @@
 // version 3 of the License, or (at your option) any later version. It is distributed WITHOUT
 // ANY WARRANTY; see plugin/LICENSE for the full licence.
 
-/*
-  ==============================================================================
-
-    This file contains the basic framework code for a JUCE plugin processor.
-
-  ==============================================================================
-*/
-
 #pragma once
 
 #include <JuceHeader.h>
+#include "DaemonClient.h"
+#include <atomic>
+#include <optional>
 
-//==============================================================================
-/**
-*/
-class FLintAudioProcessor  : public juce::AudioProcessor
+class FLintAudioProcessor  : public juce::AudioProcessor,
+                             public juce::ChangeBroadcaster
 {
 public:
-    //==============================================================================
+    enum class PluginRole
+    {
+        Master = 0,
+        Track  = 1
+    };
+
+    struct TransportSnapshot
+    {
+        double bpm = 120.0;
+        int timeSigNum = 4;
+        int timeSigDen = 4;
+        int bar = 1;
+        double beat = 1.0;
+        double ppqPosition = 0.0;
+        bool isPlaying = false;
+        bool hasValidPosition = false;
+    };
+
     FLintAudioProcessor();
     ~FLintAudioProcessor() override;
 
@@ -60,7 +70,50 @@ public:
     void getStateInformation (juce::MemoryBlock& destData) override;
     void setStateInformation (const void* data, int sizeInBytes) override;
 
-private:
     //==============================================================================
+    // FLint state, transport & shared daemon client
+
+    flint::DaemonClient& getDaemonClient() { return *daemonClient; }
+    TransportSnapshot getTransportSnapshot() const;
+
+    PluginRole getPluginRole() const;
+    void setPluginRole (PluginRole role);
+
+    juce::String getBindingId() const;
+    std::optional<flint::LocalBinding> getLocalBinding() const;
+
+    /** True when the .flp carried a binding ID from another machine that isn't bound locally. */
+    bool isForeignBinding() const;
+
+    /** Creates or updates a local binding (generates a random bindingId if none exists yet). */
+    void bindSession (const juce::String& sessionId,
+                      const juce::String& flpPath,
+                      const juce::String& pullOutDir = {});
+
+    void updateBoundFlpPath (const juce::String& flpPath);
+    void unbindSession();
+
+private:
+    struct TransportAtomics
+    {
+        std::atomic<double> bpm { 120.0 };
+        std::atomic<int> timeSigNum { 4 };
+        std::atomic<int> timeSigDen { 4 };
+        std::atomic<int> bar { 1 };
+        std::atomic<double> beat { 1.0 };
+        std::atomic<double> ppqPosition { 0.0 };
+        std::atomic<bool> isPlaying { false };
+        std::atomic<bool> hasValidPosition { false };
+    };
+
+    TransportAtomics transport;
+
+    mutable juce::CriticalSection bindingLock;
+    juce::String bindingId;
+    PluginRole pluginRole = PluginRole::Master;
+
+    // Shared across all FLint instances so multiple mixer inserts share one daemon connection.
+    juce::SharedResourcePointer<flint::DaemonClient> daemonClient;
+
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (FLintAudioProcessor)
 };

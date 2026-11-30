@@ -5,43 +5,1461 @@
 // version 3 of the License, or (at your option) any later version. It is distributed WITHOUT
 // ANY WARRANTY; see plugin/LICENSE for the full licence.
 
-/*
-  ==============================================================================
-
-    This file contains the basic framework code for a JUCE plugin editor.
-
-  ==============================================================================
-*/
-
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 
-//==============================================================================
-FLintAudioProcessorEditor::FLintAudioProcessorEditor (FLintAudioProcessor& p)
-    : AudioProcessorEditor (&p), audioProcessor (p)
+using namespace flint;
+
+// =============================================================================
+// PresenceStrip
+// =============================================================================
+
+void FLintAudioProcessorEditor::PresenceStrip::paint (juce::Graphics& g)
 {
-    // Make sure that before the constructor has finished, you've set the
-    // editor's size to whatever you need it to be.
-    setSize (400, 300);
+    auto area = getLocalBounds();
+    if (peers.empty())
+    {
+        g.setColour (palette::textMuted);
+        g.setFont (juce::Font (juce::FontOptions (11.5f)));
+        g.drawText ("No collaborators yet — share your invite ticket", area, juce::Justification::centredLeft, true);
+        return;
+    }
+
+    int x = area.getX();
+    const int y = area.getY() + 2;
+    const int h = area.getHeight() - 4;
+    g.setFont (juce::Font (juce::FontOptions (11.5f, juce::Font::bold)));
+
+    for (const auto& peer : peers)
+    {
+        auto name = peer.displayName.isNotEmpty() ? peer.displayName : peer.nodeId.substring (0, 8);
+        juce::String label = name + (peer.isSelf ? " (You)" : (peer.online ? " — Online" : " — Offline"));
+        int textW = (int) std::ceil (juce::GlyphArrangement::getStringWidth (g.getCurrentFont(), label));
+        int pillW = textW + 24;
+        if (x + pillW > area.getRight())
+            break;
+
+        juce::Rectangle<float> pill ((float) x, (float) y, (float) pillW, (float) h);
+        g.setColour (peer.online ? palette::online.withAlpha (0.14f) : palette::bgElevated);
+        g.fillRoundedRectangle (pill, (float) h * 0.5f);
+        g.setColour (peer.online ? palette::online.withAlpha (0.45f) : palette::border);
+        g.drawRoundedRectangle (pill, (float) h * 0.5f, 1.0f);
+
+        // Status dot
+        g.setColour (peer.online ? palette::online : palette::textMuted);
+        g.fillEllipse ((float) x + 7.0f, (float) y + (float) h * 0.5f - 3.0f, 6.0f, 6.0f);
+
+        g.setColour (peer.online ? palette::textPrimary : palette::textSecondary);
+        g.drawText (label, x + 17, y, textW + 4, h, juce::Justification::centredLeft, false);
+
+        x += pillW + 6;
+    }
+}
+
+// =============================================================================
+// CompatibilityContent
+// =============================================================================
+
+void FLintAudioProcessorEditor::CompatibilityContent::setReports (const std::vector<CompatibilityReport>& r,
+                                                                  bool hasSnapshots,
+                                                                  int peerCount)
+{
+    reports             = r;
+    sessionHasSnapshots = hasSnapshots;
+    totalPeers          = peerCount;
+    updateHeightForWidth (juce::jmax (380, getWidth()));
+    repaint();
+}
+
+void FLintAudioProcessorEditor::CompatibilityContent::updateHeightForWidth (int width)
+{
+    if (reports.empty())
+    {
+        setSize (width, 160);
+        return;
+    }
+
+    int y = 12;
+    for (const auto& rep : reports)
+    {
+        int cardH = 44;
+        if (rep.isCompatible())
+            cardH += 22;
+        else
+        {
+            if (rep.flVersionMismatch.isNotEmpty())
+                cardH += 24;
+            cardH += (int) rep.missingPlugins.size() * 22 + 8;
+        }
+        y += cardH + 10;
+    }
+    setSize (width, juce::jmax (160, y + 12));
+}
+
+void FLintAudioProcessorEditor::CompatibilityContent::paint (juce::Graphics& g)
+{
+    g.fillAll (palette::bgDark);
+
+    if (reports.empty())
+    {
+        g.setColour (palette::textMuted);
+        g.setFont (juce::Font (juce::FontOptions (13.0f)));
+        juce::String msg = ! sessionHasSnapshots
+                               ? "Push your first version to run plugin compatibility checks."
+                               : (totalPeers <= 1
+                                      ? "No other collaborators in this session yet.\nOnce a collaborator joins, missing plugins will appear here."
+                                      : "All collaborators have every plugin used in the latest version.");
+        g.drawFittedText (msg, getLocalBounds().reduced (24), juce::Justification::centred, 4);
+        return;
+    }
+
+    int y = 12;
+    const int x = 12;
+    const int w = getWidth() - 24;
+
+    for (const auto& rep : reports)
+    {
+        int cardH = 44;
+        if (rep.isCompatible())
+            cardH += 22;
+        else
+        {
+            if (rep.flVersionMismatch.isNotEmpty())
+                cardH += 24;
+            cardH += (int) rep.missingPlugins.size() * 22 + 8;
+        }
+
+        juce::Rectangle<int> card (x, y, w, cardH);
+        g.setColour (palette::bgSurface);
+        g.fillRoundedRectangle (card.toFloat(), 8.0f);
+        g.setColour (rep.isCompatible() ? palette::online.withAlpha (0.45f) : palette::warning.withAlpha (0.65f));
+        g.drawRoundedRectangle (card.toFloat().reduced (0.5f), 8.0f, 1.0f);
+
+        auto inner = card.reduced (12, 10);
+        auto header = inner.removeFromTop (22);
+
+        g.setFont (juce::Font (juce::FontOptions (13.5f, juce::Font::bold)));
+        g.setColour (palette::textPrimary);
+        g.drawText (rep.peerDisplayName, header.removeFromLeft (header.getWidth() - 110), juce::Justification::centredLeft, true);
+
+        g.setFont (juce::Font (juce::FontOptions (11.5f, juce::Font::bold)));
+        g.setColour (rep.isCompatible() ? palette::online : palette::warning);
+        juce::String badge = rep.isCompatible()
+                                 ? "Compatible"
+                                 : (juce::String ((int) rep.missingPlugins.size()) + " missing");
+        g.drawText (badge, header, juce::Justification::centredRight, false);
+
+        if (rep.isCompatible())
+        {
+            g.setFont (juce::Font (juce::FontOptions (12.0f)));
+            g.setColour (palette::textSecondary);
+            g.drawText ("Has all plugins used in the latest version.", inner.removeFromTop (20), juce::Justification::centredLeft, true);
+        }
+        else
+        {
+            if (rep.flVersionMismatch.isNotEmpty())
+            {
+                auto row = inner.removeFromTop (22);
+                g.setFont (juce::Font (juce::FontOptions (12.0f, juce::Font::bold)));
+                g.setColour (palette::warning);
+                g.drawText ("FL Version: " + rep.flVersionMismatch, row, juce::Justification::centredLeft, true);
+            }
+            for (const auto& mp : rep.missingPlugins)
+            {
+                auto row = inner.removeFromTop (22);
+                g.setFont (juce::Font (juce::FontOptions (12.0f, juce::Font::bold)));
+                g.setColour (palette::danger.brighter (0.25f));
+                g.drawText ("Missing: " + mp.pluginName, row.removeFromLeft (row.getWidth() / 2), juce::Justification::centredLeft, true);
+
+                g.setFont (juce::Font (juce::FontOptions (11.5f)));
+                g.setColour (palette::textSecondary);
+                g.drawText (mp.location, row, juce::Justification::centredRight, true);
+            }
+        }
+
+        y += cardH + 10;
+    }
+}
+
+// =============================================================================
+// SetupCardBackdrop / SettingsCardBackdrop / UnpushedBanner
+// =============================================================================
+
+void FLintAudioProcessorEditor::SetupCardBackdrop::paint (juce::Graphics& g)
+{
+    g.fillAll (palette::bgDark);
+    const int w = getWidth() - 20;
+
+    auto drawCard = [&] (int topY, int h, const juce::String& title, const juce::String& subtitle)
+    {
+        juce::Rectangle<int> card (10, topY, w, h);
+        g.setColour (palette::bgSurface);
+        g.fillRoundedRectangle (card.toFloat(), 8.0f);
+        g.setColour (palette::border);
+        g.drawRoundedRectangle (card.toFloat().reduced (0.5f), 8.0f, 1.0f);
+
+        g.setFont (juce::Font (juce::FontOptions (13.5f, juce::Font::bold)));
+        g.setColour (palette::textPrimary);
+        g.drawText (title, 22, topY + 10, w - 24, 18, juce::Justification::centredLeft, true);
+
+        g.setFont (juce::Font (juce::FontOptions (11.5f)));
+        g.setColour (palette::textMuted);
+        g.drawText (subtitle, 22, topY + 28, w - 24, 16, juce::Justification::centredLeft, true);
+    };
+
+    drawCard (10,  156, "Create New Session", "Start a pure-P2P session and copy an invite ticket for collaborators");
+    drawCard (178, 156, "Join Existing Session", "Paste a collaborator's invite ticket to sync and pull versions");
+    drawCard (346, 156, "Bind Existing Local Session", "Attach this FL Studio project to a session already synced on this computer");
+}
+
+void FLintAudioProcessorEditor::SettingsCardBackdrop::paint (juce::Graphics& g)
+{
+    g.fillAll (palette::bgDark);
+    const int w = getWidth() - 20;
+
+    auto drawSection = [&] (int topY, int h, const juce::String& title)
+    {
+        juce::Rectangle<int> card (10, topY, w, h);
+        g.setColour (palette::bgSurface);
+        g.fillRoundedRectangle (card.toFloat(), 8.0f);
+        g.setColour (palette::border);
+        g.drawRoundedRectangle (card.toFloat().reduced (0.5f), 8.0f, 1.0f);
+
+        g.setFont (juce::Font (juce::FontOptions (13.0f, juce::Font::bold)));
+        g.setColour (palette::textPrimary);
+        g.drawText (title, 22, topY + 10, w - 24, 18, juce::Justification::centredLeft, true);
+    };
+
+    drawSection (10,  76,  "Profile");
+    drawSection (96,  116, "Sync & Disk Storage (Keep newest N versions)");
+    drawSection (222, 138, "Sharing & Access Control");
+    drawSection (370, 140, "About FLint");
+
+    g.setFont (juce::Font (juce::FontOptions (11.5f)));
+    g.setColour (palette::textSecondary);
+    juce::String aboutText =
+        "FLint plugin v" + juce::String (JucePlugin_VersionString)
+        + (daemonVersionText.isNotEmpty() ? ("  •  Daemon " + daemonVersionText) : "")
+        + "\nFLint plugin is free software under the GNU AGPL v3, with NO WARRANTY.\n"
+        + "Built with JUCE (AGPLv3). The separate flint-daemon is licensed under MIT.";
+    g.drawFittedText (aboutText, 22, 396, w - 24, 62, juce::Justification::topLeft, 4);
+}
+
+void FLintAudioProcessorEditor::UnpushedBanner::paint (juce::Graphics& g)
+{
+    if (lines.isEmpty())
+        return;
+
+    auto bounds = getLocalBounds().toFloat();
+    g.setColour (palette::accent.withAlpha (0.14f));
+    g.fillRoundedRectangle (bounds, 6.0f);
+    g.setColour (palette::accent.withAlpha (0.65f));
+    g.drawRoundedRectangle (bounds.reduced (0.5f), 6.0f, 1.0f);
+
+    auto area = getLocalBounds().reduced (10, 6);
+    g.setFont (juce::Font (juce::FontOptions (12.0f, juce::Font::bold)));
+    g.setColour (palette::accent);
+    g.drawText ("Unpushed changes detected on disk — ready to Push:", area.removeFromTop (18), juce::Justification::centredLeft, true);
+
+    g.setFont (juce::Font (juce::FontOptions (11.5f)));
+    g.setColour (palette::textPrimary);
+    int show = juce::jmin (3, lines.size());
+    for (int i = 0; i < show; ++i)
+        g.drawText ("• " + lines[i], area.removeFromTop (16), juce::Justification::centredLeft, true);
+}
+
+// =============================================================================
+// FLintAudioProcessorEditor
+// =============================================================================
+
+FLintAudioProcessorEditor::FLintAudioProcessorEditor (FLintAudioProcessor& p)
+    : AudioProcessorEditor (&p),
+      audioProcessor (p),
+      timelineList ({
+          [this] (const SnapshotInfo& snap) { handlePull (snap, false); },
+          [this] (const SnapshotInfo& snap) { handlePull (snap, true); },
+          [this] (const SnapshotInfo& snap)
+          {
+              explicitParentId = (explicitParentId == snap.id) ? juce::String() : snap.id;
+              updateTimelineView();
+              resized();
+          }
+      })
+{
+    setLookAndFeel (&lookAndFeel);
+    setResizable (true, true);
+    setResizeLimits (460, 540, 980, 980);
+    setSize (540, 680);
+
+    // Header buttons
+    styleSecondaryButton (roleButton);
+    roleButton.setTooltip ("Toggle plugin role saved in this project (Master vs Track)");
+    roleButton.onClick = [this]()
+    {
+        auto next = (audioProcessor.getPluginRole() == FLintAudioProcessor::PluginRole::Master)
+                        ? FLintAudioProcessor::PluginRole::Track
+                        : FLintAudioProcessor::PluginRole::Master;
+        audioProcessor.setPluginRole (next);
+        updateHeaderAndVisibility();
+    };
+    addAndMakeVisible (roleButton);
+
+    styleSecondaryButton (retryConnButton);
+    retryConnButton.onClick = [this]() { audioProcessor.getDaemonClient().reconnectNow(); };
+    addAndMakeVisible (retryConnButton);
+
+    stylePrimaryButton (copyTicketBtn);
+    copyTicketBtn.onClick = [this]() { handleShare (false); };
+    addAndMakeVisible (copyTicketBtn);
+
+    styleSecondaryButton (unlinkBtn);
+    unlinkBtn.setTooltip ("Unbind this instance to switch or create another session");
+    unlinkBtn.onClick = [this]()
+    {
+        audioProcessor.unbindSession();
+        sessionState.reset();
+        explicitParentId.clear();
+        unpushedDiffLines.clear();
+        foreignBannerDismissed = false;
+        updateHeaderAndVisibility();
+        refreshSessionsList();
+    };
+    addAndMakeVisible (unlinkBtn);
+
+    addAndMakeVisible (presenceStrip);
+
+    // Toast / Foreign binding buttons
+    stylePrimaryButton (openInFlBtn);
+    openInFlBtn.onClick = [this]()
+    {
+        if (lastPulledFlpPath.isNotEmpty())
+            juce::File (lastPulledFlpPath).startAsProcess();
+    };
+    addChildComponent (openInFlBtn);
+
+    styleSecondaryButton (showInFolderBtn);
+    showInFolderBtn.onClick = [this]()
+    {
+        if (lastPulledFlpPath.isNotEmpty())
+            juce::File (lastPulledFlpPath).revealToUser();
+        else if (lastPulledDir.isNotEmpty())
+            juce::File (lastPulledDir).revealToUser();
+    };
+    addChildComponent (showInFolderBtn);
+
+    styleSecondaryButton (dismissToastBtn);
+    dismissToastBtn.onClick = [this]() { clearToast(); };
+    addChildComponent (dismissToastBtn);
+
+    stylePrimaryButton (foreignJoinBtn);
+    foreignJoinBtn.onClick = [this]()
+    {
+        foreignBannerDismissed = true;
+        joinTicketEditor.grabKeyboardFocus();
+        resized();
+        repaint();
+    };
+    addChildComponent (foreignJoinBtn);
+
+    styleSecondaryButton (foreignDismissBtn);
+    foreignDismissBtn.onClick = [this]()
+    {
+        audioProcessor.unbindSession();
+        foreignBannerDismissed = false;
+        updateHeaderAndVisibility();
+    };
+    addChildComponent (foreignDismissBtn);
+
+    // -------------------------------------------------------------------------
+    // Setup View (unbound)
+    // -------------------------------------------------------------------------
+    createNameEditor.setTextToShowWhenEmpty ("Session name (e.g. Midnight Drive)", palette::textMuted);
+    createFlpEditor.setTextToShowWhenEmpty ("Path to project .flp or .zip", palette::textMuted);
+    styleSecondaryButton (createBrowseBtn);
+    stylePrimaryButton (createSubmitBtn);
+
+    createBrowseBtn.onClick = [this]()
+    {
+        fileChooser = std::make_unique<juce::FileChooser> ("Select FL Studio Project", juce::File(), "*.flp;*.zip");
+        fileChooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                                  [sp = safeThis] (const juce::FileChooser& fc)
+                                  {
+                                      if (sp == nullptr) return;
+                                      auto f = fc.getResult();
+                                      if (f.existsAsFile())
+                                      {
+                                          sp->createFlpEditor.setText (f.getFullPathName());
+                                          if (sp->createNameEditor.getText().trim().isEmpty())
+                                              sp->createNameEditor.setText (f.getFileNameWithoutExtension());
+                                      }
+                                  });
+    };
+    createSubmitBtn.onClick = [this]() { handleCreateSession(); };
+
+    joinTicketEditor.setTextToShowWhenEmpty ("Paste invite ticket (flint1... / doc...)", palette::textMuted);
+    joinFolderEditor.setTextToShowWhenEmpty ("Optional: local pull folder (defaults to Documents/FLint)", palette::textMuted);
+    styleSecondaryButton (joinBrowseBtn);
+    stylePrimaryButton (joinSubmitBtn);
+
+    joinBrowseBtn.onClick = [this]()
+    {
+        fileChooser = std::make_unique<juce::FileChooser> ("Choose Pull Destination Folder", juce::File());
+        fileChooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
+                                  [sp = safeThis] (const juce::FileChooser& fc)
+                                  {
+                                      if (sp == nullptr) return;
+                                      auto f = fc.getResult();
+                                      if (f.isDirectory())
+                                          sp->joinFolderEditor.setText (f.getFullPathName());
+                                  });
+    };
+    joinSubmitBtn.onClick = [this]() { handleJoinSession(); };
+
+    existingSessionBox.setTextWhenNothingSelected ("Select an existing session on this machine...");
+    existingFlpEditor.setTextToShowWhenEmpty ("Path to project .flp or .zip", palette::textMuted);
+    styleSecondaryButton (existingBrowseBtn);
+    styleSecondaryButton (existingBindBtn);
+
+    existingBrowseBtn.onClick = [this]()
+    {
+        fileChooser = std::make_unique<juce::FileChooser> ("Select FL Studio Project", juce::File(), "*.flp;*.zip");
+        fileChooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                                  [sp = safeThis] (const juce::FileChooser& fc)
+                                  {
+                                      if (sp == nullptr) return;
+                                      auto f = fc.getResult();
+                                      if (f.existsAsFile())
+                                          sp->existingFlpEditor.setText (f.getFullPathName());
+                                  });
+    };
+    existingBindBtn.onClick = [this]() { handleBindExistingSession(); };
+
+    for (auto* c : std::initializer_list<juce::Component*> {
+             &createNameEditor, &createFlpEditor, &createBrowseBtn, &createSubmitBtn,
+             &joinTicketEditor, &joinFolderEditor, &joinBrowseBtn, &joinSubmitBtn,
+             &existingSessionBox, &existingFlpEditor, &existingBrowseBtn, &existingBindBtn })
+        setupContent.addAndMakeVisible (c);
+
+    setupViewport.setViewedComponent (&setupContent, false);
+    setupViewport.setScrollBarsShown (true, false);
+    addChildComponent (setupViewport);
+
+    // -------------------------------------------------------------------------
+    // Tab 1: Timeline
+    // -------------------------------------------------------------------------
+    flpPathEditor.setTextToShowWhenEmpty ("Select your project .flp to push...", palette::textMuted);
+    flpPathEditor.onReturnKey = [this]()
+    {
+        audioProcessor.updateBoundFlpPath (flpPathEditor.getText().trim());
+        updateTimelineView();
+    };
+    flpPathEditor.onFocusLost = [this]()
+    {
+        audioProcessor.updateBoundFlpPath (flpPathEditor.getText().trim());
+        updateTimelineView();
+    };
+    styleSecondaryButton (flpBrowseBtn);
+    flpBrowseBtn.onClick = [this]()
+    {
+        fileChooser = std::make_unique<juce::FileChooser> ("Select FL Studio Project", juce::File (flpPathEditor.getText()), "*.flp;*.zip");
+        fileChooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                                  [sp = safeThis] (const juce::FileChooser& fc)
+                                  {
+                                      if (sp == nullptr) return;
+                                      auto f = fc.getResult();
+                                      if (f.existsAsFile())
+                                      {
+                                          sp->flpPathEditor.setText (f.getFullPathName());
+                                          sp->audioProcessor.updateBoundFlpPath (f.getFullPathName());
+                                          sp->updateTimelineView();
+                                      }
+                                  });
+    };
+
+    pushNoteEditor.setTextToShowWhenEmpty ("What changed? (optional push note)", palette::textMuted);
+    pushNoteEditor.onReturnKey = [this]() { handlePush(); };
+
+    styleSecondaryButton (clearBaseBtn);
+    clearBaseBtn.onClick = [this]()
+    {
+        explicitParentId.clear();
+        updateTimelineView();
+        resized();
+    };
+
+    stylePrimaryButton (pushBtn);
+    pushBtn.onClick = [this]() { handlePush(); };
+
+    timelineTab.addAndMakeVisible (flpPathEditor);
+    timelineTab.addAndMakeVisible (flpBrowseBtn);
+    timelineTab.addChildComponent (unpushedBanner);
+    timelineTab.addAndMakeVisible (pushNoteEditor);
+    timelineTab.addChildComponent (clearBaseBtn);
+    timelineTab.addAndMakeVisible (pushBtn);
+
+    timelineViewport.setViewedComponent (&timelineList, false);
+    timelineViewport.setScrollBarsShown (true, false);
+    timelineTab.addAndMakeVisible (timelineViewport);
+
+    // -------------------------------------------------------------------------
+    // Tab 2: Compatibility
+    // -------------------------------------------------------------------------
+    compatViewport.setViewedComponent (&compatContent, false);
+    compatViewport.setScrollBarsShown (true, false);
+    compatTab.addAndMakeVisible (compatViewport);
+
+    // -------------------------------------------------------------------------
+    // Tab 3: Settings & About
+    // -------------------------------------------------------------------------
+    displayNameEditor.setTextToShowWhenEmpty ("Your producer display name", palette::textMuted);
+    stylePrimaryButton (saveNameBtn);
+    saveNameBtn.onClick = [this]() { handleSaveProfile(); };
+
+    styleSecondaryButton (syncLatestBtn);
+    syncLatestBtn.onClick = [this]() { handleSync (false); };
+    styleSecondaryButton (syncAllBtn);
+    syncAllBtn.onClick = [this]() { handleSync (true); };
+
+    pruneKeepEditor.setText ("20");
+    pruneKeepEditor.setInputRestrictions (4, "0123456789");
+    styleSecondaryButton (pruneDryBtn);
+    pruneDryBtn.onClick = [this]() { handlePrune (true); };
+    styleSecondaryButton (pruneNowBtn);
+    pruneNowBtn.onClick = [this]() { handlePrune (false); };
+
+    styleSecondaryButton (shareWriteBtn);
+    shareWriteBtn.onClick = [this]() { handleShare (false); };
+    styleSecondaryButton (shareReadBtn);
+    shareReadBtn.onClick = [this]() { handleShare (true); };
+    styleDangerButton (rotateBtn);
+    rotateBtn.onClick = [this]() { handleRotate(); };
+
+    styleSecondaryButton (sourceLinkBtn);
+    sourceLinkBtn.onClick = []()
+    {
+        juce::URL ("https://github.com/shrihari808/FLint").launchInDefaultBrowser();
+    };
+
+    for (auto* c : std::initializer_list<juce::Component*> {
+             &displayNameEditor, &saveNameBtn,
+             &syncLatestBtn, &syncAllBtn, &pruneKeepEditor, &pruneDryBtn, &pruneNowBtn,
+             &hideIpToggle, &shareWriteBtn, &shareReadBtn, &rotateBtn, &sourceLinkBtn })
+        settingsContent.addAndMakeVisible (c);
+
+    settingsViewport.setViewedComponent (&settingsContent, false);
+    settingsViewport.setScrollBarsShown (true, false);
+    settingsTab.addAndMakeVisible (settingsViewport);
+
+    tabs.setTabBarDepth (34);
+    tabs.addTab ("Timeline", palette::bgDark, &timelineTab, false);
+    tabs.addTab ("Compatibility", palette::bgDark, &compatTab, false);
+    tabs.addTab ("Settings", palette::bgDark, &settingsTab, false);
+    addChildComponent (tabs);
+
+    // Wire listeners
+    audioProcessor.addChangeListener (this);
+    auto& client = audioProcessor.getDaemonClient();
+    client.addListener (this);
+    connState  = client.getConnectionState();
+    connDetail = client.getConnectionDetail();
+
+    updateHeaderAndVisibility();
+    if (connState == DaemonClient::ConnectionState::Connected)
+        refreshAllFromDaemon();
+
+    startTimerHz (8); // Lightweight UI refresh for transport readout
 }
 
 FLintAudioProcessorEditor::~FLintAudioProcessorEditor()
 {
+    stopTimer();
+    audioProcessor.removeChangeListener (this);
+    audioProcessor.getDaemonClient().removeListener (this);
+    setLookAndFeel (nullptr);
 }
 
-//==============================================================================
+// =============================================================================
+// Listeners & Timer
+// =============================================================================
+
+void FLintAudioProcessorEditor::timerCallback()
+{
+    // Repaint only the compact top header bar for live BPM/bar display.
+    repaint (0, 0, getWidth(), 44);
+}
+
+void FLintAudioProcessorEditor::changeListenerCallback (juce::ChangeBroadcaster*)
+{
+    updateHeaderAndVisibility();
+    if (connState == DaemonClient::ConnectionState::Connected)
+        refreshSessionState();
+}
+
+void FLintAudioProcessorEditor::daemonConnectionChanged (DaemonClient::ConnectionState state,
+                                                         const juce::String& detail)
+{
+    connState  = state;
+    connDetail = detail;
+    updateHeaderAndVisibility();
+
+    if (state == DaemonClient::ConnectionState::Connected)
+        refreshAllFromDaemon();
+}
+
+void FLintAudioProcessorEditor::daemonEventReceived (const DaemonEvent& event)
+{
+    auto binding = audioProcessor.getLocalBinding();
+    const juce::String mySessionId = binding.has_value() ? binding->sessionId : juce::String();
+
+    switch (event.type)
+    {
+        case DaemonEvent::Type::PeerPresence:
+            if (mySessionId.isNotEmpty() && event.sessionId == mySessionId && sessionState.has_value())
+            {
+                bool found = false;
+                for (auto& p : sessionState->peers)
+                {
+                    if (p.nodeId == event.nodeId)
+                    {
+                        p.online = event.online;
+                        if (event.displayName.isNotEmpty())
+                            p.displayName = event.displayName;
+                        found = true;
+                        break;
+                    }
+                }
+                if (found)
+                    presenceStrip.setPeers (sessionState->peers);
+                else
+                    refreshSessionState();
+            }
+            break;
+
+        case DaemonEvent::Type::SnapshotReceived:
+            if (mySessionId.isNotEmpty() && event.sessionId == mySessionId)
+            {
+                if (event.remote)
+                    setToast ("New version arrived from a collaborator!", palette::branchCyan);
+                refreshSessionState();
+            }
+            break;
+
+        case DaemonEvent::Type::CommentAdded:
+        case DaemonEvent::Type::CrateItemAdded:
+            if (mySessionId.isNotEmpty() && event.sessionId == mySessionId)
+                refreshSessionState();
+            break;
+
+        case DaemonEvent::Type::FlpModifiedOnDisk:
+            if (mySessionId.isNotEmpty() && event.sessionId == mySessionId)
+            {
+                unpushedDiffLines    = event.diffSummary;
+                unpushedBanner.lines = unpushedDiffLines;
+                unpushedBanner.setVisible (! unpushedDiffLines.isEmpty());
+                unpushedBanner.repaint();
+                resized();
+                repaint();
+            }
+            break;
+
+        case DaemonEvent::Type::SessionsChanged:
+            refreshSessionsList();
+            if (mySessionId.isNotEmpty())
+                refreshSessionState();
+            break;
+
+        case DaemonEvent::Type::EventsDropped:
+            refreshAllFromDaemon();
+            break;
+
+        case DaemonEvent::Type::JobUpdated:
+            if (event.job.has_value() && event.job->jobId == activeJobId)
+            {
+                const auto& job = *event.job;
+                if (job.status == "succeeded")
+                {
+                    activeJobId.clear();
+                    if (job.kind == "push" && job.pushResult.has_value())
+                    {
+                        const auto& pr = *job.pushResult;
+                        unpushedDiffLines.clear();
+                        unpushedBanner.lines.clear();
+                        unpushedBanner.setVisible (false);
+                        explicitParentId.clear();
+                        if (pr.divergedFromLatest)
+                        {
+                            setToast ("Parallel branch created — someone pushed while you worked on an older base. Use 'Continue from here' on any version to choose which branch continues.",
+                                      palette::branchCyan);
+                        }
+                        else
+                        {
+                            juce::String msg = "Pushed #" + pr.snapshot.id.substring (0, 8)
+                                               + " (" + juce::String (pr.newBlobs) + " new, "
+                                               + juce::String (pr.reusedBlobs) + " reused)";
+                            if (! pr.missingSamples.isEmpty())
+                                msg << "  •  " << pr.missingSamples.size() << " sample(s) missing";
+                            setToast (msg, pr.missingSamples.isEmpty() ? palette::online : palette::warning);
+                        }
+                        refreshSessionState();
+                    }
+                    else if (job.kind == "pull" && job.pullResult.has_value())
+                    {
+                        const auto& pull = *job.pullResult;
+                        lastPulledFlpPath = pull.flpPath;
+                        lastPulledDir     = pull.outputDir;
+
+                        if (pendingContinueOnPull && pull.flpPath.isNotEmpty())
+                        {
+                            pendingContinueOnPull = false;
+                            audioProcessor.updateBoundFlpPath (pull.flpPath);
+                            flpPathEditor.setText (pull.flpPath, false);
+                            explicitParentId.clear();
+                        }
+
+                        juce::String msg = "Pulled #" + pull.snapshot.id.substring (0, 8)
+                                           + " (" + juce::String (pull.filesWritten) + " files, "
+                                           + juce::String (pull.rewrittenSamplePaths) + " sample paths rewritten)";
+                        setToast (msg, palette::online, true);
+                        updateTimelineView();
+                    }
+                    else if (job.kind == "sync" && job.syncResult.has_value())
+                    {
+                        const auto& sr = *job.syncResult;
+                        juce::String msg = "Synced: " + juce::String (sr.downloaded) + " downloaded, "
+                                           + juce::String (sr.alreadyLocal) + " already local";
+                        if (! sr.unavailable.isEmpty())
+                            msg << " (" << sr.unavailable.size() << " unavailable — peer offline)";
+                        setToast (msg, sr.unavailable.isEmpty() ? palette::online : palette::warning);
+                    }
+                    else if (job.kind == "join")
+                    {
+                        setToast ("Joined session (" + juce::String (job.joinSnapshotsSynced) + " version(s) synced)", palette::online);
+                        refreshSessionsList();
+                        refreshSessionState();
+                    }
+                }
+                else if (job.status == "failed")
+                {
+                    activeJobId.clear();
+                    pendingContinueOnPull = false;
+                    setToast (job.kind.toUpperCase() + " failed: " + job.error.message, palette::danger);
+                }
+            }
+            break;
+
+        default:
+            break;
+    }
+}
+
+// =============================================================================
+// Daemon Requests
+// =============================================================================
+
+void FLintAudioProcessorEditor::refreshAllFromDaemon()
+{
+    refreshProfile();
+    refreshSessionsList();
+    refreshSessionState();
+}
+
+void FLintAudioProcessorEditor::refreshProfile()
+{
+    audioProcessor.getDaemonClient().getProfile ([sp = safeThis] (DaemonClient::Result<ProfileInfo> res)
+    {
+        if (sp == nullptr || ! res.ok)
+            return;
+        sp->profile = res.value;
+        if (! sp->displayNameEditor.hasKeyboardFocus (true))
+            sp->displayNameEditor.setText (res.value.displayName, false);
+    });
+}
+
+void FLintAudioProcessorEditor::refreshSessionsList()
+{
+    audioProcessor.getDaemonClient().listSessions ([sp = safeThis] (DaemonClient::Result<std::vector<SessionSummary>> res)
+    {
+        if (sp == nullptr || ! res.ok)
+            return;
+        sp->availableSessions = std::move (res.value);
+        sp->existingSessionBox.clear (juce::dontSendNotification);
+        int id = 1;
+        for (const auto& s : sp->availableSessions)
+            sp->existingSessionBox.addItem (s.displayTitle() + " (" + s.sessionId.substring (0, 8) + ")", id++);
+    });
+}
+
+void FLintAudioProcessorEditor::refreshSessionState()
+{
+    auto binding = audioProcessor.getLocalBinding();
+    if (! binding.has_value())
+        return;
+
+    audioProcessor.getDaemonClient().getSessionState (binding->sessionId,
+                                                      [sp = safeThis] (DaemonClient::Result<SessionState> res)
+    {
+        if (sp == nullptr)
+            return;
+        if (! res.ok)
+        {
+            if (res.error.code == "session_not_found")
+                sp->setToast ("Bound session not found on this daemon — click Switch to rebind.", palette::warning);
+            return;
+        }
+        sp->sessionState = std::move (res.value);
+        sp->presenceStrip.setPeers (sp->sessionState->peers);
+        sp->updateTimelineView();
+        sp->updateCompatibilityView();
+        sp->updateHeaderAndVisibility();
+    });
+}
+
+void FLintAudioProcessorEditor::handleCreateSession()
+{
+    auto name = createNameEditor.getText().trim();
+    auto flp  = createFlpEditor.getText().trim();
+    if (name.isEmpty())
+    {
+        setToast ("Enter a session name first.", palette::warning);
+        return;
+    }
+
+    setToast ("Creating session...", palette::accent);
+    audioProcessor.getDaemonClient().createSession (name, [sp = safeThis, flp] (DaemonClient::Result<SessionCreated> res)
+    {
+        if (sp == nullptr) return;
+        if (! res.ok)
+        {
+            sp->setToast ("Create failed: " + res.error.message, palette::danger);
+            return;
+        }
+        juce::SystemClipboard::copyTextToClipboard (res.value.inviteTicket);
+        sp->audioProcessor.bindSession (res.value.sessionId, flp);
+        sp->setToast ("Session created & invite ticket copied to clipboard!", palette::online);
+        sp->refreshAllFromDaemon();
+    });
+}
+
+void FLintAudioProcessorEditor::handleJoinSession()
+{
+    auto ticket = joinTicketEditor.getText().trim();
+    auto outDir = joinFolderEditor.getText().trim();
+    if (ticket.isEmpty())
+    {
+        setToast ("Paste an invite ticket first.", palette::warning);
+        return;
+    }
+
+    setToast ("Joining session and syncing metadata...", palette::accent);
+    audioProcessor.getDaemonClient().joinSession (ticket, [sp = safeThis, outDir] (bool ok, juce::String sid, juce::String jid, ApiError err)
+    {
+        if (sp == nullptr) return;
+        if (! ok)
+        {
+            sp->setToast ("Join failed: " + err.message, palette::danger);
+            return;
+        }
+        sp->activeJobId   = jid;
+        sp->activeJobKind = "join";
+        sp->audioProcessor.bindSession (sid, {}, outDir);
+        sp->foreignBannerDismissed = false;
+        sp->setToast ("Joining session... waiting for initial sync", palette::accent);
+        sp->refreshAllFromDaemon();
+    });
+}
+
+void FLintAudioProcessorEditor::handleBindExistingSession()
+{
+    int idx = existingSessionBox.getSelectedItemIndex();
+    if (idx < 0 || idx >= (int) availableSessions.size())
+    {
+        setToast ("Pick an existing session from the dropdown.", palette::warning);
+        return;
+    }
+    auto flp = existingFlpEditor.getText().trim();
+    audioProcessor.bindSession (availableSessions[(size_t) idx].sessionId, flp);
+    setToast ("Bound to session " + availableSessions[(size_t) idx].displayTitle(), palette::online);
+    refreshSessionState();
+}
+
+void FLintAudioProcessorEditor::handlePush()
+{
+    auto binding = audioProcessor.getLocalBinding();
+    if (! binding.has_value())
+        return;
+
+    auto flpPath = flpPathEditor.getText().trim();
+    if (flpPath.isEmpty() || ! juce::File (flpPath).existsAsFile())
+    {
+        setToast ("Select an existing .flp or .zip project file before pushing.", palette::warning);
+        return;
+    }
+
+    audioProcessor.updateBoundFlpPath (flpPath);
+    auto note = pushNoteEditor.getText().trim();
+
+    setToast ("Pushing project snapshot...", palette::accent);
+    audioProcessor.getDaemonClient().pushSession (binding->sessionId, flpPath, note, explicitParentId,
+                                                  [sp = safeThis] (DaemonClient::Result<juce::String> res)
+    {
+        if (sp == nullptr) return;
+        if (! res.ok)
+        {
+            sp->setToast ("Push failed: " + res.error.message, palette::danger);
+            return;
+        }
+        sp->activeJobId   = res.value;
+        sp->activeJobKind = "push";
+        sp->pushNoteEditor.clear();
+    });
+}
+
+void FLintAudioProcessorEditor::handlePull (const SnapshotInfo& snap, bool continueFromHere)
+{
+    auto binding = audioProcessor.getLocalBinding();
+    if (! binding.has_value())
+        return;
+
+    pendingContinueOnPull = continueFromHere;
+    setToast ("Pulling #" + snap.id.substring (0, 8) + " (downloading any missing samples)...", palette::accent);
+    audioProcessor.getDaemonClient().pullSession (binding->sessionId, snap.id, binding->pullOutDir, true,
+                                                  [sp = safeThis] (DaemonClient::Result<juce::String> res)
+    {
+        if (sp == nullptr) return;
+        if (! res.ok)
+        {
+            sp->pendingContinueOnPull = false;
+            sp->setToast ("Pull failed: " + res.error.message, palette::danger);
+            return;
+        }
+        sp->activeJobId   = res.value;
+        sp->activeJobKind = "pull";
+    });
+}
+
+void FLintAudioProcessorEditor::handleSync (bool all)
+{
+    auto binding = audioProcessor.getLocalBinding();
+    if (! binding.has_value())
+        return;
+
+    setToast (all ? "Syncing all snapshot files..." : "Syncing latest snapshot files...", palette::accent);
+    audioProcessor.getDaemonClient().syncSession (binding->sessionId, all,
+                                                  [sp = safeThis] (DaemonClient::Result<juce::String> res)
+    {
+        if (sp == nullptr) return;
+        if (! res.ok)
+        {
+            sp->setToast ("Sync failed: " + res.error.message, palette::danger);
+            return;
+        }
+        sp->activeJobId   = res.value;
+        sp->activeJobKind = "sync";
+    });
+}
+
+void FLintAudioProcessorEditor::handlePrune (bool dryRun)
+{
+    auto binding = audioProcessor.getLocalBinding();
+    if (! binding.has_value())
+        return;
+
+    int keep = juce::jmax (1, pruneKeepEditor.getText().getIntValue());
+    audioProcessor.getDaemonClient().pruneSession (binding->sessionId, keep, dryRun,
+                                                   [sp = safeThis] (DaemonClient::Result<PruneReport> res)
+    {
+        if (sp == nullptr) return;
+        if (! res.ok)
+        {
+            sp->setToast ("Prune failed: " + res.error.message, palette::danger);
+            return;
+        }
+        const auto& r = res.value;
+        juce::String msg = (r.dryRun ? "[Dry run] " : "Pruned: ")
+                           + juce::String (r.releasedBlobs) + " blob(s) eligible for GC, keeping "
+                           + juce::String (r.keptSnapshots) + " newest snapshot(s)";
+        sp->setToast (msg, palette::online);
+    });
+}
+
+void FLintAudioProcessorEditor::handleShare (bool readOnly)
+{
+    auto binding = audioProcessor.getLocalBinding();
+    if (! binding.has_value())
+        return;
+
+    const bool hideIp = hideIpToggle.getToggleState();
+    audioProcessor.getDaemonClient().shareSession (binding->sessionId, readOnly, hideIp,
+                                                   [sp = safeThis, readOnly] (DaemonClient::Result<juce::String> res)
+    {
+        if (sp == nullptr) return;
+        if (! res.ok)
+        {
+            sp->setToast ("Share failed: " + res.error.message, palette::danger);
+            return;
+        }
+        juce::SystemClipboard::copyTextToClipboard (res.value);
+        sp->setToast (readOnly ? "Read-only seeder ticket copied to clipboard!"
+                               : "Collaborator write ticket copied to clipboard!",
+                      palette::online);
+    });
+}
+
+void FLintAudioProcessorEditor::handleRotate()
+{
+    auto binding = audioProcessor.getLocalBinding();
+    if (! binding.has_value())
+        return;
+
+    juce::AlertWindow::showOkCancelBox (
+        juce::MessageBoxIconType::WarningIcon,
+        "Rotate Session?",
+        "This copies history to a brand-new session namespace and stops syncing the old one.\n"
+        "Send the new invite ticket only to collaborators who should keep access.",
+        "Rotate Session",
+        "Cancel",
+        this,
+        juce::ModalCallbackFunction::create ([sp = safeThis, sid = binding->sessionId, flp = binding->flpPath, outDir = binding->pullOutDir] (int result)
+        {
+            if (sp == nullptr || result == 0)
+                return;
+
+            sp->setToast ("Rotating session...", palette::accent);
+            sp->audioProcessor.getDaemonClient().rotateSession (sid, [sp, flp, outDir] (DaemonClient::Result<RotateResult> res)
+            {
+                if (sp == nullptr) return;
+                if (! res.ok)
+                {
+                    sp->setToast ("Rotate failed: " + res.error.message, palette::danger);
+                    return;
+                }
+                juce::SystemClipboard::copyTextToClipboard (res.value.created.inviteTicket);
+                sp->audioProcessor.bindSession (res.value.created.sessionId, flp, outDir);
+                sp->setToast ("Session rotated! New ticket copied to clipboard (" + juce::String (res.value.copiedEntries) + " entries copied).",
+                              palette::online);
+                sp->refreshAllFromDaemon();
+            });
+        }));
+}
+
+void FLintAudioProcessorEditor::handleSaveProfile()
+{
+    auto name = displayNameEditor.getText().trim();
+    if (name.isEmpty())
+    {
+        setToast ("Display name cannot be empty.", palette::warning);
+        return;
+    }
+
+    audioProcessor.getDaemonClient().setProfile (name, [sp = safeThis] (DaemonClient::Result<ProfileInfo> res)
+    {
+        if (sp == nullptr) return;
+        if (! res.ok)
+        {
+            sp->setToast ("Could not save display name: " + res.error.message, palette::danger);
+            return;
+        }
+        sp->profile = res.value;
+        sp->setToast ("Display name saved as \"" + res.value.displayName + "\"", palette::online);
+        sp->refreshSessionState();
+    });
+}
+
+// =============================================================================
+// UI Updates & Helpers
+// =============================================================================
+
+juce::String FLintAudioProcessorEditor::readWorkspaceBaseSnapshotId (const juce::String& flpPath,
+                                                                     const juce::String& sessionId) const
+{
+    if (flpPath.isEmpty() || sessionId.isEmpty())
+        return {};
+    auto recFile = juce::File (flpPath).getParentDirectory().getChildFile (".flint").getChildFile (sessionId + ".json");
+    if (! recFile.existsAsFile())
+        return {};
+    auto parsed = juce::JSON::parse (recFile);
+    if (auto* obj = parsed.getDynamicObject())
+        return obj->getProperty ("base_snapshot_id").toString();
+    return {};
+}
+
+void FLintAudioProcessorEditor::updateHeaderAndVisibility()
+{
+    roleButton.setButtonText (audioProcessor.getPluginRole() == FLintAudioProcessor::PluginRole::Track ? "Track" : "Master");
+
+    const bool connected = (connState == DaemonClient::ConnectionState::Connected);
+    const auto binding   = audioProcessor.getLocalBinding();
+    const bool isBound   = binding.has_value();
+
+    retryConnButton.setVisible (! connected);
+    copyTicketBtn.setVisible (isBound && connected);
+    unlinkBtn.setVisible (isBound);
+    presenceStrip.setVisible (isBound);
+
+    tabs.setVisible (isBound);
+    setupViewport.setVisible (! isBound);
+
+    if (isBound)
+    {
+        if (! flpPathEditor.hasKeyboardFocus (true))
+            flpPathEditor.setText (binding->flpPath, false);
+        bool writable = ! sessionState.has_value() || sessionState->session.writable;
+        pushBtn.setEnabled (connected && writable);
+        rotateBtn.setEnabled (connected && writable);
+    }
+
+    createSubmitBtn.setEnabled (connected);
+    joinSubmitBtn.setEnabled (connected);
+    existingBindBtn.setEnabled (connected);
+
+    const bool showForeign = ! isBound && audioProcessor.isForeignBinding() && ! foreignBannerDismissed;
+    foreignJoinBtn.setVisible (showForeign);
+    foreignDismissBtn.setVisible (showForeign);
+
+    auto health = audioProcessor.getDaemonClient().getLastHealth();
+    settingsContent.daemonVersionText = health.daemonVersion.isNotEmpty() ? ("v" + health.daemonVersion) : juce::String();
+    settingsContent.repaint();
+
+    resized();
+    repaint();
+}
+
+void FLintAudioProcessorEditor::updateTimelineView()
+{
+    auto binding = audioProcessor.getLocalBinding();
+    if (! sessionState.has_value() || ! binding.has_value())
+    {
+        timelineList.setData ({}, {}, {}, true);
+        clearBaseBtn.setVisible (false);
+        return;
+    }
+
+    auto baseId = readWorkspaceBaseSnapshotId (binding->flpPath, binding->sessionId);
+    timelineList.setData (sessionState->snapshots, baseId, explicitParentId, sessionState->session.writable);
+    clearBaseBtn.setVisible (explicitParentId.isNotEmpty());
+    if (explicitParentId.isNotEmpty())
+        clearBaseBtn.setButtonText ("Base: #" + explicitParentId.substring (0, 6) + " x");
+}
+
+void FLintAudioProcessorEditor::updateCompatibilityView()
+{
+    if (! sessionState.has_value())
+    {
+        tabs.setTabName (1, "Compatibility");
+        compatContent.setReports ({}, false, 0);
+        return;
+    }
+
+    int warnCount = sessionState->totalCompatibilityWarnings();
+    tabs.setTabName (1, warnCount > 0 ? ("Compatibility (" + juce::String (warnCount) + ")") : "Compatibility");
+    compatContent.setReports (sessionState->compatibility,
+                              ! sessionState->snapshots.empty(),
+                              (int) sessionState->peers.size());
+}
+
+void FLintAudioProcessorEditor::setToast (const juce::String& message, juce::Colour accent, bool showPullButtons)
+{
+    toastMessage        = message;
+    toastColour         = accent;
+    toastVisible        = true;
+    toastHasPullActions = showPullButtons;
+
+    openInFlBtn.setVisible (toastVisible && toastHasPullActions && lastPulledFlpPath.isNotEmpty());
+    showInFolderBtn.setVisible (toastVisible && toastHasPullActions && (lastPulledFlpPath.isNotEmpty() || lastPulledDir.isNotEmpty()));
+    dismissToastBtn.setVisible (toastVisible);
+
+    resized();
+    repaint();
+}
+
+void FLintAudioProcessorEditor::clearToast()
+{
+    toastVisible        = false;
+    toastHasPullActions = false;
+    openInFlBtn.setVisible (false);
+    showInFolderBtn.setVisible (false);
+    dismissToastBtn.setVisible (false);
+    resized();
+    repaint();
+}
+
+// =============================================================================
+// Painting & Layout
+// =============================================================================
+
 void FLintAudioProcessorEditor::paint (juce::Graphics& g)
 {
-    // (Our component is opaque, so we must completely fill the background with a solid colour)
-    g.fillAll (getLookAndFeel().findColour (juce::ResizableWindow::backgroundColourId));
+    g.fillAll (palette::bgDark);
 
-    g.setColour (juce::Colours::white);
-    g.setFont (juce::FontOptions (15.0f));
-    g.drawFittedText ("Hello World!", getLocalBounds(), juce::Justification::centred, 1);
+    const auto binding = audioProcessor.getLocalBinding();
+    const bool isBound = binding.has_value();
+
+    // Top Header Bar
+    auto headerArea = getLocalBounds().removeFromTop (isBound ? 94 : 48);
+    g.setColour (palette::bgSurface);
+    g.fillRect (headerArea);
+    g.setColour (palette::border);
+    g.fillRect (0, headerArea.getBottom() - 1, getWidth(), 1);
+
+    // Row 1: Brand + Transport + Connection Status
+    auto row1 = headerArea.removeFromTop (44).reduced (12, 8);
+    g.setFont (juce::Font (juce::FontOptions (17.0f, juce::Font::bold)));
+    g.setColour (palette::accent);
+    g.drawText ("FLint", row1.removeFromLeft (52), juce::Justification::centredLeft, false);
+
+    // Space for roleButton (already placed at x=66..124)
+    row1.removeFromLeft (68);
+
+    // Live DAW transport pill
+    auto tr = audioProcessor.getTransportSnapshot();
+    if (tr.hasValidPosition)
+    {
+        juce::String trText = juce::String (tr.bpm, 1) + " BPM  •  Bar "
+                              + juce::String (tr.bar) + "." + juce::String ((int) tr.beat);
+        g.setFont (juce::Font (juce::FontOptions (11.5f)));
+        g.setColour (tr.isPlaying ? palette::online : palette::textMuted);
+        g.drawText (trText, row1.removeFromLeft (155), juce::Justification::centredLeft, true);
+    }
+
+    // Connection status indicator on the right (leaving space for retry button if visible)
+    int rightReserve = retryConnButton.isVisible() ? 66 : 0;
+    auto statusArea = row1.withTrimmedRight (rightReserve);
+    juce::Colour dotCol = palette::textMuted;
+    juce::String statusLabel = connDetail;
+    switch (connState)
+    {
+        case DaemonClient::ConnectionState::Connected:       dotCol = palette::online;  statusLabel = "Connected"; break;
+        case DaemonClient::ConnectionState::Connecting:      dotCol = palette::accent;  statusLabel = "Connecting..."; break;
+        case DaemonClient::ConnectionState::StartingDaemon:  dotCol = palette::accent;  statusLabel = "Starting daemon..."; break;
+        case DaemonClient::ConnectionState::VersionMismatch: dotCol = palette::danger;  statusLabel = "Update FLint"; break;
+        case DaemonClient::ConnectionState::Disconnected:    dotCol = palette::warning; statusLabel = "Reconnecting..."; break;
+    }
+
+    g.setFont (juce::Font (juce::FontOptions (11.5f, juce::Font::bold)));
+    int statusW = (int) std::ceil (juce::GlyphArrangement::getStringWidth (g.getCurrentFont(), statusLabel)) + 16;
+    auto badgeRect = statusArea.removeFromRight (statusW);
+    g.setColour (dotCol);
+    g.fillEllipse ((float) badgeRect.getX(), (float) badgeRect.getCentreY() - 3.5f, 7.0f, 7.0f);
+    g.setColour (palette::textSecondary);
+    g.drawText (statusLabel, badgeRect.withTrimmedLeft (11), juce::Justification::centredLeft, false);
+
+    // Row 2 (when bound): Session Name
+    if (isBound)
+    {
+        auto row2 = headerArea.removeFromTop (24).reduced (12, 0);
+        juce::String title = sessionState.has_value()
+                                 ? sessionState->session.displayTitle()
+                                 : binding->sessionId.substring (0, 12);
+        if (sessionState.has_value() && ! sessionState->session.writable)
+            title << "  [Read-Only]";
+
+        g.setFont (juce::Font (juce::FontOptions (14.0f, juce::Font::bold)));
+        g.setColour (palette::textPrimary);
+        g.drawText (title, row2.withTrimmedRight (170), juce::Justification::centredLeft, true);
+    }
+
+    // Contextual Banners below header
+    int y = isBound ? 98 : 52;
+
+    if (connState == DaemonClient::ConnectionState::VersionMismatch)
+    {
+        juce::Rectangle<int> banner (10, y, getWidth() - 20, 34);
+        g.setColour (palette::danger.withAlpha (0.20f));
+        g.fillRoundedRectangle (banner.toFloat(), 6.0f);
+        g.setColour (palette::danger);
+        g.drawRoundedRectangle (banner.toFloat().reduced (0.5f), 6.0f, 1.0f);
+        g.setFont (juce::Font (juce::FontOptions (12.0f, juce::Font::bold)));
+        g.drawText (connDetail, banner.reduced (10, 0), juce::Justification::centredLeft, true);
+        y += 40;
+    }
+
+    const bool showForeign = ! isBound && audioProcessor.isForeignBinding() && ! foreignBannerDismissed;
+    if (showForeign)
+    {
+        juce::Rectangle<int> banner (10, y, getWidth() - 20, 56);
+        g.setColour (palette::branchCyan.withAlpha (0.14f));
+        g.fillRoundedRectangle (banner.toFloat(), 8.0f);
+        g.setColour (palette::branchCyan.withAlpha (0.65f));
+        g.drawRoundedRectangle (banner.toFloat().reduced (0.5f), 8.0f, 1.0f);
+        g.setFont (juce::Font (juce::FontOptions (12.0f, juce::Font::bold)));
+        g.setColour (palette::textPrimary);
+        g.drawText ("This project was linked to a FLint session on another computer. Join it?",
+                    banner.reduced (10, 6).removeFromTop (20), juce::Justification::centredLeft, true);
+        y += 62;
+    }
+
+    if (toastVisible)
+    {
+        int toastH = toastHasPullActions ? 62 : 36;
+        juce::Rectangle<int> banner (10, y, getWidth() - 20, toastH);
+        g.setColour (toastColour.withAlpha (0.15f));
+        g.fillRoundedRectangle (banner.toFloat(), 6.0f);
+        g.setColour (toastColour.withAlpha (0.65f));
+        g.drawRoundedRectangle (banner.toFloat().reduced (0.5f), 6.0f, 1.0f);
+        g.setFont (juce::Font (juce::FontOptions (12.0f)));
+        g.setColour (palette::textPrimary);
+        auto textArea = banner.reduced (10, 6).withTrimmedRight (28);
+        if (toastHasPullActions)
+            textArea = textArea.removeFromTop (22);
+        g.drawFittedText (toastMessage, textArea, juce::Justification::centredLeft, 2);
+    }
+
+    // Paint section labels inside Setup & Settings cards via child repainting if needed
+    if (! isBound && setupViewport.isVisible())
+    {
+        // Setup cards are painted directly inside setupContent? Let's draw a subtle hint if disconnected.
+    }
 }
 
 void FLintAudioProcessorEditor::resized()
 {
-    // This is generally where you'll want to lay out the positions of any
-    // subcomponents in your editor..
+    const auto binding = audioProcessor.getLocalBinding();
+    const bool isBound = binding.has_value();
+
+    // Header Row 1 buttons
+    roleButton.setBounds (66, 11, 58, 22);
+    if (retryConnButton.isVisible())
+        retryConnButton.setBounds (getWidth() - 68, 11, 56, 22);
+
+    // Header Row 2 & 3 (when bound)
+    if (isBound)
+    {
+        unlinkBtn.setBounds (getWidth() - 72, 46, 60, 22);
+        copyTicketBtn.setBounds (getWidth() - 166, 46, 88, 22);
+        presenceStrip.setBounds (12, 70, getWidth() - 24, 22);
+    }
+
+    int y = isBound ? 98 : 52;
+
+    if (connState == DaemonClient::ConnectionState::VersionMismatch)
+        y += 40;
+
+    const bool showForeign = ! isBound && audioProcessor.isForeignBinding() && ! foreignBannerDismissed;
+    if (showForeign)
+    {
+        foreignJoinBtn.setBounds (20, y + 28, 102, 22);
+        foreignDismissBtn.setBounds (128, y + 28, 96, 22);
+        y += 62;
+    }
+
+    if (toastVisible)
+    {
+        int toastH = toastHasPullActions ? 62 : 36;
+        dismissToastBtn.setBounds (getWidth() - 36, y + 6, 22, 22);
+        if (toastHasPullActions)
+        {
+            openInFlBtn.setBounds (20, y + 32, 134, 24);
+            showInFolderBtn.setBounds (162, y + 32, 114, 24);
+        }
+        y += toastH + 6;
+    }
+
+    auto mainArea = getLocalBounds().withTop (y);
+
+    // -------------------------------------------------------------------------
+    // Unbound: Session Setup View
+    // -------------------------------------------------------------------------
+    if (! isBound)
+    {
+        setupViewport.setBounds (mainArea);
+        int cw = juce::jmax (380, mainArea.getWidth() - 14);
+        const int pad = 22;
+        const int innerW = cw - pad * 2;
+
+        // Card 1: Create Session (topY = 10, height = 156)
+        createNameEditor.setBounds (pad, 60, innerW, 28);
+        createFlpEditor.setBounds (pad, 94, innerW - 86, 28);
+        createBrowseBtn.setBounds (pad + innerW - 80, 94, 80, 28);
+        createSubmitBtn.setBounds (pad, 128, 180, 28);
+
+        // Card 2: Join Session (topY = 178, height = 156)
+        joinTicketEditor.setBounds (pad, 228, innerW, 28);
+        joinFolderEditor.setBounds (pad, 262, innerW - 86, 28);
+        joinBrowseBtn.setBounds (pad + innerW - 80, 262, 80, 28);
+        joinSubmitBtn.setBounds (pad, 296, 150, 28);
+
+        // Card 3: Bind Existing Session (topY = 346, height = 156)
+        existingSessionBox.setBounds (pad, 396, innerW, 28);
+        existingFlpEditor.setBounds (pad, 430, innerW - 86, 28);
+        existingBrowseBtn.setBounds (pad + innerW - 80, 430, 80, 28);
+        existingBindBtn.setBounds (pad, 464, 150, 28);
+
+        setupContent.setSize (cw, juce::jmax (mainArea.getHeight(), 520));
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // Bound: Tabbed Workspace
+    // -------------------------------------------------------------------------
+    tabs.setBounds (mainArea);
+    auto tabBounds = timelineTab.getLocalBounds();
+
+    // Tab 1: Timeline
+    {
+        auto area = tabBounds.reduced (10, 8);
+        auto flpRow = area.removeFromTop (28);
+        flpBrowseBtn.setBounds (flpRow.removeFromRight (82));
+        flpRow.removeFromRight (6);
+        flpPathEditor.setBounds (flpRow);
+
+        area.removeFromTop (6);
+
+        if (unpushedBanner.isVisible() && ! unpushedBanner.lines.isEmpty())
+        {
+            int bh = 32 + juce::jmin (3, unpushedBanner.lines.size()) * 16;
+            unpushedBanner.setBounds (area.removeFromTop (bh));
+            area.removeFromTop (6);
+        }
+
+        // Push row
+        auto pushRow = area.removeFromTop (30);
+        pushBtn.setBounds (pushRow.removeFromRight (74));
+        pushRow.removeFromRight (6);
+        if (clearBaseBtn.isVisible())
+        {
+            clearBaseBtn.setBounds (pushRow.removeFromRight (116));
+            pushRow.removeFromRight (6);
+        }
+        pushNoteEditor.setBounds (pushRow);
+
+        area.removeFromTop (8);
+        timelineViewport.setBounds (area);
+        timelineList.updateHeightForWidth (juce::jmax (360, area.getWidth() - 12));
+    }
+
+    // Tab 2: Compatibility
+    {
+        compatViewport.setBounds (compatTab.getLocalBounds());
+        compatContent.updateHeightForWidth (juce::jmax (360, compatTab.getWidth() - 12));
+    }
+
+    // Tab 3: Settings & About
+    {
+        settingsViewport.setBounds (settingsTab.getLocalBounds());
+        int cw = juce::jmax (360, settingsTab.getWidth() - 14);
+        const int pad = 22;
+        const int innerW = cw - pad * 2;
+
+        // Profile section (topY = 10, height = 76)
+        displayNameEditor.setBounds (pad, 44, innerW - 106, 28);
+        saveNameBtn.setBounds (pad + innerW - 100, 44, 100, 28);
+
+        // Sync & Disk section (topY = 96, height = 116)
+        syncLatestBtn.setBounds (pad, 130, 120, 28);
+        syncAllBtn.setBounds (pad + 128, 130, 100, 28);
+        pruneKeepEditor.setBounds (pad, 168, 64, 28);
+        pruneDryBtn.setBounds (pad + 72, 168, 86, 28);
+        pruneNowBtn.setBounds (pad + 166, 168, 130, 28);
+
+        // Sharing & Access section (topY = 222, height = 138)
+        hideIpToggle.setBounds (pad, 254, innerW, 24);
+        shareWriteBtn.setBounds (pad, 284, 146, 28);
+        shareReadBtn.setBounds (pad + 154, 284, 210, 28);
+        rotateBtn.setBounds (pad, 320, 146, 28);
+
+        // About FLint section (topY = 370, height = 140)
+        sourceLinkBtn.setBounds (pad, 466, 180, 28);
+
+        settingsContent.setSize (cw, juce::jmax (settingsTab.getHeight(), 528));
+    }
 }
