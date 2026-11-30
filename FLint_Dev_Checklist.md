@@ -27,7 +27,7 @@
 | **M3** — Daemon server | Background service, localhost API, file watcher, presence | Plugin-free end-to-end flow works through HTTP/WS only | 🔶 Exit check passes (`server_api` test); watcher (3.2) + auto-start/logs (3.3) left |
 | **M4** — Plugin MVP | Plugin connected to daemon: timeline, push/pull, diffs, warnings | Full push → pull loop from inside FL Studio, no UI stutter | ⬜ |
 | **M5** — Audio previews | Bar-synced capture + in-plugin audition | Every push can carry a playable preview | ⬜ |
-| **M8 + M9** — **V1.0** | Real-world testing, installers for Windows **and macOS**, CI, docs | A non-developer collaborator on either OS installs and syncs without help, including a Windows ↔ Mac session | ⬜ |
+| **M8 + M9** — **V1.0** | Real-world testing, installers for Windows **and macOS**, GitHub Releases (9.4), CI, docs | A non-developer collaborator on either OS installs and syncs without help, including a Windows ↔ Mac session | ⬜ |
 | **M6 + M7** — V1.1 | Bar-locked comments, stem fallback, shared crate | Collaborators exchange notes and stems without leaving FL | ⬜ |
 
 ---
@@ -225,7 +225,7 @@
 
 ### 4.0 — Build & Install Without Admin
 - [ ] Install the built plugin to the **per-user** plugin folder, never a system folder: Windows `%LOCALAPPDATA%\Programs\Common\VST3`; macOS `~/Library/Audio/Plug-Ins/VST3` and `~/Library/Audio/Plug-Ins/Components` (AU)
-- [x] CMake builds AU on macOS (as well as VST3), as a universal arm64 + x86_64 binary for macOS 11+ *(not yet built on a Mac; CI does it)*
+- [x] CMake builds AU on macOS (as well as VST3), as a universal arm64 + x86_64 binary for macOS 11+ *(built in CI on macOS; `auval` passes)*
 - [ ] Confirm FL Studio finds and loads it after a plugin scan, on Windows and on macOS (both VST3 and AU), and that `auval -v aufx Flnt Flnt` passes
 
 ### 4.1 — Processor State & Transport Tracking (`PluginProcessor`)
@@ -330,11 +330,11 @@
 > **Done when:** a collaborator who has never seen the repo installs FLint from a single download and joins a session in under 5 minutes, without admin rights.
 
 ### 9.1 — Continuous Integration (GitHub Actions)
-- [x] Daemon job on `windows-latest`, `macos-latest` (Apple Silicon) and `macos-15-intel` (Intel): `cargo test --workspace --locked` (`.github/workflows/ci.yml`; **has not run yet**, it runs once pushed)
+- [x] Daemon job on `windows-latest`, `macos-latest` (Apple Silicon) and `macos-15-intel` (Intel): `cargo test --workspace --locked` (`.github/workflows/ci.yml`; first run passed on all three, 2026-11-30)
 - [ ] Add `cargo fmt --check` and `cargo clippy -- -D warnings` to the daemon job
-- [x] Plugin job on Windows and macOS: CMake build (JUCE via `FetchContent`), plus `auval` validation of the AU on macOS *(has not run yet)*
+- [x] Plugin job on Windows and macOS: CMake build (JUCE via `FetchContent`), plus `auval` validation of the AU on macOS *(first run passed, 2026-11-30)*
 - [ ] Nightly job running the `--ignored` internet test
-- [ ] Release job: build signed artifacts when a `v*` tag is pushed
+- [ ] Release job: build signed artifacts when a `v*` tag is pushed (details in 9.4)
 
 ### 9.2 — Installer & Updates
 - [ ] **Windows per-user installer** (no admin): `flint-daemon.exe` → `%LOCALAPPDATA%\Programs\FLint\`, `FLint.vst3` → `%LOCALAPPDATA%\Programs\Common\VST3\`, auto-start entry, uninstaller
@@ -344,9 +344,34 @@
 - [ ] Data/format versioning: add `schema_version` to snapshot records; newer daemons must read older records (already done for v0.2.1 fields via `serde(default)`); document the policy
 
 ### 9.3 — Licensing & Docs
-- [ ] **Decide the JUCE licence before distributing the plugin.** JUCE is dual-licensed (AGPLv3 or a commercial/free-tier licence), and the AGPL option would require the plugin to be AGPL, not the MIT declared in `Cargo.toml`. Check the current JUCE terms.
+- [x] **JUCE licence decided (2026-11-30): open source.** JUCE is used under its AGPLv3 option, so the **plugin is AGPL-3.0-or-later** (`plugin/LICENSE`, SPDX headers in `plugin/Source`); the **daemon stays MIT** (`daemon/LICENSE`) because it doesn't use JUCE and runs as a separate program. Overview for users in the root `LICENSE.md`.
+- [ ] Plugin shows its licence: an *About* panel with "FLint is free software under the GNU AGPL v3, no warranty", a link to the source code, and JUCE's notice (AGPL §5d "Appropriate Legal Notices")
+- [ ] Every release links to its exact source (GitHub Releases attach the tagged source archives automatically; mention it in the release notes) — required by the AGPL for anyone who receives the plugin
+- [ ] Contributions: add a short `CONTRIBUTING.md` stating that contributions to `plugin/` are AGPL-3.0-or-later and to `daemon/` are MIT
+- [ ] Legacy `sidecar/` is ISC (its `package.json`); archive it (0.2) rather than relicensing
+- [ ] Check the licences of the plugin's other SDKs (VST3 SDK, Apple AU SDK) and list all third-party licences in a `THIRD_PARTY_NOTICES` file shipped with the installers (`cargo about` can generate the Rust part)
 - [ ] `README.md`: install steps, collaborator quickstart, seeder setup, troubleshooting (firewall, "files unavailable" = author offline)
 - [ ] Privacy note for users: what is stored where, what seeders can see, how to remove a collaborator
+
+### 9.4 — Releases & Distribution (GitHub Releases)
+
+> Users download FLint from the repository's **GitHub Releases** page. A release is created by pushing a version tag; CI builds every file and attaches it, so nothing is built on a developer machine.
+
+- [ ] **Versioning:** one version for the daemon, plugin and installers (`daemon/Cargo.toml` workspace version = `plugin/CMakeLists.txt` `project(VERSION)`), semantic versioning. Pre-releases are tagged `vX.Y.Z-beta.N`; CI fails if the tag and the two version numbers disagree.
+- [ ] **Release workflow** (`.github/workflows/release.yml`, on `v*` tags): build on Windows, macOS and Linux runners, then create a GitHub Release (marked *pre-release* for `-beta` tags) with these files:
+  | File | Contents |
+  |---|---|
+  | `FLint-<ver>-windows-x64-setup.exe` | per-user installer: daemon, `FLint.vst3`, auto-start (9.2) |
+  | `FLint-<ver>-macos-universal.pkg` | per-user installer: universal daemon, `FLint.vst3`, `FLint.component`, LaunchAgent (9.2) |
+  | `flint-daemon-<ver>-linux-x64.tar.gz`, `-linux-arm64.tar.gz` | daemon only, for seeders on a VPS / Raspberry Pi |
+  | `flint-daemon-<ver>-windows-x64.zip`, `-macos-universal.tar.gz` | daemon only (seeder / CLI use without the plugin) |
+  | `SHA256SUMS` | checksums of every file above |
+- [ ] **Linux seeder builds:** add `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` daemon builds (cross-compile or ARM runner); run the test suite on Linux in CI too
+- [ ] **Release notes:** generated from the Change Log table; always state `api_version` changes and data-format changes ("pulls from older versions still work" or not)
+- [ ] **Beta phase (before signing certificates exist):** publish GitHub *pre-releases* for testers, unsigned. Include a "first launch" note: Windows SmartScreen → *More info → Run anyway*; macOS → ad-hoc signed build (`codesign -s -`) so it runs on Apple Silicon, opened with *right-click → Open* (or `xattr -dr com.apple.quarantine` on the plugin bundles). Testers on both OSes.
+- [ ] **Signed releases (V1.0):** the release workflow signs and notarizes using secrets stored in GitHub (Apple Developer ID certificate + notarization API key; Windows signing certificate or Azure Trusted Signing). Costs: Apple Developer Program yearly fee; Windows signing certificate or service.
+- [ ] **Update check** (9.2) reads the newest non-pre-release from the GitHub Releases API; beta testers can opt into pre-releases. Notify only (no auto-updater in V1.0).
+- [ ] **Smoke test each release** on a clean Windows and a clean Mac user account: download, install without admin, plugin appears in FL Studio, join a session made on the other OS.
 
 ---
 
@@ -365,7 +390,7 @@
 
 | Version | Date | Highlights |
 |---|---|---|
-| *(unreleased)* | 2026-11-30 | macOS is a V1.0 target: cross-OS sample paths, portable pulled file names, macOS zip junk ignored, macOS per-user plugin folders (AU), owner-only key/token files, AU + universal plugin build, Windows + macOS CI. M3 API server: `flint-daemon serve` (axum HTTP + WebSocket on 127.0.0.1), token/Origin/Host checks, `daemon.json` discovery, jobs, live events from P2P changes, presence, auto-prefetch, API contract in `flint_core::api` + ARCHITECTURE §5.4, two-daemon HTTP test |
+| *(unreleased)* | 2026-11-30 | Licensing: plugin AGPL-3.0-or-later (JUCE AGPL option), daemon MIT; release plan (9.4). macOS is a V1.0 target: cross-OS sample paths, portable pulled file names, macOS zip junk ignored, macOS per-user plugin folders (AU), owner-only key/token files, AU + universal plugin build, Windows + macOS CI. M3 API server: `flint-daemon serve` (axum HTTP + WebSocket on 127.0.0.1), token/Origin/Host checks, `daemon.json` discovery, jobs, live events from P2P changes, presence, auto-prefetch, API contract in `flint_core::api` + ARCHITECTURE §5.4, two-daemon HTTP test |
 | 0.2.1 | 2026-11-25 | 16 review fixes: correct parents via `.flint` records, on-demand downloads, zip folder structure, missing-sample reports, sample-path rewrite, streaming ingest, GC + `prune`, read-only seeders, `rotate`, `--hide-ip`, arrangement + plugin-setting diffs, smarter channel/pattern matching, embedded-sample detection, FL plugin database scan, saved profile, pinned Iroh versions, offline tests |
 | 0.2.0 | 2026-11 | Direction C: Rust workspace, `.flp` parser + musical diff, VST scanner, Iroh sync engine, seeder, JUCE CMake migration |
 | 0.1 | 2026-11 | Node.js + Hypercore sidecar prototype (`sidecar/`, to be archived) |
