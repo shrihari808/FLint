@@ -317,18 +317,28 @@ struct SnapshotInfo
     juce::StringArray missingSamples;
     int assetCount = 0;
     bool hasPreview = false;
+    juce::String previewAudioBlob;
+    std::vector<float> previewPeaks;
 
     static SnapshotInfo fromVar (const juce::var& v)
     {
         SnapshotInfo s;
         if (auto* obj = v.getDynamicObject())
         {
-            s.id          = obj->getProperty ("id").toString();
-            s.author      = obj->getProperty ("author").toString();
-            s.createdAt   = (int64_t) obj->getProperty ("created_at");
-            s.note        = obj->getProperty ("note").toString();
-            s.flpFilename = obj->getProperty ("flp_filename").toString();
-            s.hasPreview  = obj->getProperty ("preview_audio_blob").toString().isNotEmpty();
+            s.id               = obj->getProperty ("id").toString();
+            s.author           = obj->getProperty ("author").toString();
+            s.createdAt        = (int64_t) obj->getProperty ("created_at");
+            s.note             = obj->getProperty ("note").toString();
+            s.flpFilename      = obj->getProperty ("flp_filename").toString();
+            s.previewAudioBlob = obj->getProperty ("preview_audio_blob").toString();
+            s.hasPreview       = s.previewAudioBlob.isNotEmpty();
+
+            if (auto* arr = obj->getProperty ("preview_peaks").getArray())
+            {
+                s.previewPeaks.reserve ((size_t) arr->size());
+                for (const auto& pk : *arr)
+                    s.previewPeaks.push_back (juce::jlimit (0.0f, 1.0f, (float) pk));
+            }
 
             if (auto* arr = obj->getProperty ("parent_ids").getArray())
                 for (const auto& p : *arr)

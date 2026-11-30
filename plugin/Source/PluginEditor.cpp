@@ -283,6 +283,10 @@ FLintAudioProcessorEditor::FLintAudioProcessorEditor (FLintAudioProcessor& p)
               explicitParentId = (explicitParentId == snap.id) ? juce::String() : snap.id;
               updateTimelineView();
               resized();
+          },
+          [this] (const SnapshotInfo& snap, float seekNorm, bool fromPlayBtn)
+          {
+              handleAuditionSnapshot (snap, seekNorm, fromPlayBtn);
           }
       })
 {
@@ -490,16 +494,85 @@ FLintAudioProcessorEditor::FLintAudioProcessorEditor (FLintAudioProcessor& p)
     stylePrimaryButton (pushBtn);
     pushBtn.onClick = [this]() { handlePush(); };
 
+    // Phase 5: Bar-synced preview capture controls
+    captureBarsBox.addItem ("4 bars", 4);
+    captureBarsBox.addItem ("8 bars", 8);
+    captureBarsBox.addItem ("16 bars", 16);
+    captureBarsBox.addItem ("Until Stop", 100);
+    captureBarsBox.setSelectedId (8, juce::dontSendNotification);
+    captureBarsBox.setTooltip ("Length of bar-synced audio preview to record");
+
+    styleSecondaryButton (recPreviewBtn);
+    recPreviewBtn.setTooltip ("Arm bar-synced preview capture (waits for next bar in FL Studio)");
+    recPreviewBtn.onClick = [this]() { handleRecordPreviewToggle(); };
+
+    capturedWaveform.onSeekOrPlay = [this] (float norm) { handleAuditionCapturedPreview (norm); };
+
+    styleDangerButton (discardPreviewBtn);
+    discardPreviewBtn.setTooltip ("Discard captured preview");
+    discardPreviewBtn.onClick = [this]()
+    {
+        if (audioProcessor.getAuditionPlayer().getStatus().snapshotId == "__local_capture__")
+            audioProcessor.getAuditionPlayer().stop();
+        audioProcessor.getCaptureEngine().clear();
+        updateCaptureUiState();
+        resized();
+    };
+
+    captureStatusLabel.setFont (juce::Font (juce::FontOptions (11.5f)));
+    captureStatusLabel.setColour (juce::Label::textColourId, palette::textSecondary);
+    captureStatusLabel.setJustificationType (juce::Justification::centredLeft);
+
+    // Phase 5: Loudness-matched A/B audition footer bar
+    auditionLabel.setFont (juce::Font (juce::FontOptions (11.5f, juce::Font::bold)));
+    auditionLabel.setColour (juce::Label::textColourId, palette::textPrimary);
+    auditionLabel.setJustificationType (juce::Justification::centredLeft);
+
+    stylePrimaryButton (auditionPlayPauseBtn);
+    auditionPlayPauseBtn.onClick = [this]() { audioProcessor.getAuditionPlayer().togglePlayPause(); };
+
+    styleSecondaryButton (auditionStopBtn);
+    auditionStopBtn.onClick = [this]() { audioProcessor.getAuditionPlayer().stop(); };
+
+    loudnessMatchToggle.setToggleState (audioProcessor.getAuditionPlayer().isLoudnessMatchEnabled(), juce::dontSendNotification);
+    loudnessMatchToggle.setTooltip ("Normalize A/B audition playback to -14 dBFS RMS so louder versions don't sound better by default");
+    loudnessMatchToggle.onClick = [this]()
+    {
+        audioProcessor.getAuditionPlayer().setLoudnessMatchEnabled (loudnessMatchToggle.getToggleState());
+    };
+
+    auditionBar.addAndMakeVisible (auditionLabel);
+    auditionBar.addAndMakeVisible (auditionPlayPauseBtn);
+    auditionBar.addAndMakeVisible (auditionStopBtn);
+    auditionBar.addAndMakeVisible (loudnessMatchToggle);
+
     timelineTab.addAndMakeVisible (flpPathEditor);
     timelineTab.addAndMakeVisible (flpBrowseBtn);
     timelineTab.addChildComponent (unpushedBanner);
     timelineTab.addAndMakeVisible (pushNoteEditor);
     timelineTab.addChildComponent (clearBaseBtn);
     timelineTab.addAndMakeVisible (pushBtn);
+    timelineTab.addAndMakeVisible (captureBarsBox);
+    timelineTab.addAndMakeVisible (recPreviewBtn);
+    timelineTab.addChildComponent (capturedWaveform);
+    timelineTab.addChildComponent (discardPreviewBtn);
+    timelineTab.addChildComponent (captureStatusLabel);
+    timelineTab.addChildComponent (auditionBar);
 
     timelineViewport.setViewedComponent (&timelineList, false);
     timelineViewport.setScrollBarsShown (true, false);
     timelineTab.addAndMakeVisible (timelineViewport);
+
+    audioProcessor.getCaptureEngine().setOnCaptureComplete ([sp = safeThis] (CapturedPreview preview)
+    {
+        if (sp == nullptr) return;
+        sp->capturedWaveform.setPeaks (preview.peaks);
+        sp->updateCaptureUiState();
+        sp->resized();
+        sp->setToast ("Preview recorded (" + juce::String (preview.durationSecs, 1) + "s, "
+                          + juce::String (preview.rmsDb, 1) + " dBFS) — click waveform to audition or Push to attach.",
+                      palette::online);
+    });
 
     // -------------------------------------------------------------------------
     // Tab 2: Compatibility
@@ -564,15 +637,17 @@ FLintAudioProcessorEditor::FLintAudioProcessorEditor (FLintAudioProcessor& p)
     connDetail = client.getConnectionDetail();
 
     updateHeaderAndVisibility();
+    updateCaptureUiState();
     if (connState == DaemonClient::ConnectionState::Connected)
         refreshAllFromDaemon();
 
-    startTimerHz (8); // Lightweight UI refresh for transport readout
+    startTimerHz (15); // Lightweight UI refresh for transport, capture timer, and waveform playhead
 }
 
 FLintAudioProcessorEditor::~FLintAudioProcessorEditor()
 {
     stopTimer();
+    audioProcessor.getCaptureEngine().setOnCaptureComplete (nullptr);
     audioProcessor.removeChangeListener (this);
     audioProcessor.getDaemonClient().removeListener (this);
     setLookAndFeel (nullptr);
@@ -584,8 +659,51 @@ FLintAudioProcessorEditor::~FLintAudioProcessorEditor()
 
 void FLintAudioProcessorEditor::timerCallback()
 {
-    // Repaint only the compact top header bar for live BPM/bar display.
+    // Repaint compact top header bar for live BPM/bar display.
     repaint (0, 0, getWidth(), 44);
+
+    // Update capture button/label while armed or recording
+    auto capState = audioProcessor.getCaptureEngine().getState();
+    if (capState == AudioCaptureEngine::State::Armed
+        || capState == AudioCaptureEngine::State::Recording
+        || capState == AudioCaptureEngine::State::Finalizing)
+    {
+        updateCaptureUiState();
+    }
+
+    // Update waveform playheads & A/B audition footer bar
+    auto aud = audioProcessor.getAuditionPlayer().getStatus();
+    timelineList.updateAuditionPlayback (aud.snapshotId, aud.playing, aud.loading, aud.normalizedPos);
+
+    const bool isLocalCapture = (aud.snapshotId == "__local_capture__");
+    capturedWaveform.setPlaybackState (isLocalCapture, isLocalCapture && aud.playing, isLocalCapture ? aud.normalizedPos : 0.0f);
+
+    const bool showBar = aud.loading || aud.playing || (aud.durationSecs > 0.0 && aud.snapshotId.isNotEmpty());
+    if (auditionBar.isVisible() != showBar)
+    {
+        auditionBar.setVisible (showBar);
+        resized();
+    }
+
+    if (showBar)
+    {
+        auto fmtTime = [] (double secs) -> juce::String
+        {
+            int s = juce::jmax (0, (int) std::floor (secs));
+            return juce::String (s / 60) + ":" + juce::String (s % 60).paddedLeft ('0', 2);
+        };
+
+        juce::String lbl = aud.loading
+                               ? ("Loading preview " + aud.label + "...")
+                               : (aud.label + "   " + fmtTime (aud.positionSecs) + " / " + fmtTime (aud.durationSecs));
+        if (! aud.loading && aud.loudnessMatched && aud.measuredRmsDb > -90.0f)
+        {
+            juce::String sign = (aud.appliedGainDb >= 0.0f) ? "+" : "";
+            lbl << "   (" << sign << juce::String (aud.appliedGainDb, 1) << " dB)";
+        }
+        auditionLabel.setText (lbl, juce::dontSendNotification);
+        auditionPlayPauseBtn.setButtonText (aud.playing ? "Pause" : "Play");
+    }
 }
 
 void FLintAudioProcessorEditor::changeListenerCallback (juce::ChangeBroadcaster*)
@@ -686,6 +804,13 @@ void FLintAudioProcessorEditor::daemonEventReceived (const DaemonEvent& event)
                         unpushedBanner.lines.clear();
                         unpushedBanner.setVisible (false);
                         explicitParentId.clear();
+                        if (audioProcessor.getCaptureEngine().getState() == AudioCaptureEngine::State::Ready)
+                        {
+                            if (audioProcessor.getAuditionPlayer().getStatus().snapshotId == "__local_capture__")
+                                audioProcessor.getAuditionPlayer().stop();
+                            audioProcessor.getCaptureEngine().clear();
+                            updateCaptureUiState();
+                        }
                         if (pr.divergedFromLatest)
                         {
                             setToast ("Parallel branch created — someone pushed while you worked on an older base. Use 'Continue from here' on any version to choose which branch continues.",
@@ -898,8 +1023,17 @@ void FLintAudioProcessorEditor::handlePush()
     audioProcessor.updateBoundFlpPath (flpPath);
     auto note = pushNoteEditor.getText().trim();
 
-    setToast ("Pushing project snapshot...", palette::accent);
+    juce::String previewPath;
+    std::vector<float> previewPeaks;
+    if (auto cap = audioProcessor.getCaptureEngine().getCompletedPreview(); cap.has_value() && cap->isValid())
+    {
+        previewPath  = cap->filePath;
+        previewPeaks = cap->peaks;
+    }
+
+    setToast (previewPath.isNotEmpty() ? "Pushing snapshot with audio preview..." : "Pushing project snapshot...", palette::accent);
     audioProcessor.getDaemonClient().pushSession (binding->sessionId, flpPath, note, explicitParentId,
+                                                  previewPath, previewPeaks,
                                                   [sp = safeThis] (DaemonClient::Result<juce::String> res)
     {
         if (sp == nullptr) return;
@@ -1063,6 +1197,163 @@ void FLintAudioProcessorEditor::handleSaveProfile()
         sp->setToast ("Display name saved as \"" + res.value.displayName + "\"", palette::online);
         sp->refreshSessionState();
     });
+}
+
+void FLintAudioProcessorEditor::handleRecordPreviewToggle()
+{
+    auto& cap = audioProcessor.getCaptureEngine();
+    auto st   = cap.getState();
+
+    if (st == AudioCaptureEngine::State::Armed || st == AudioCaptureEngine::State::Recording)
+    {
+        cap.stop();
+        updateCaptureUiState();
+        return;
+    }
+
+    if (st == AudioCaptureEngine::State::Finalizing)
+        return;
+
+    // Stop audition playback before arming capture so we don't confuse playback with live input.
+    audioProcessor.getAuditionPlayer().stop();
+
+    int id = captureBarsBox.getSelectedId();
+    int bars = (id == 100) ? 0 : juce::jmax (1, id);
+    cap.arm (bars, true);
+    updateCaptureUiState();
+    resized();
+}
+
+void FLintAudioProcessorEditor::handleAuditionCapturedPreview (float seekNorm)
+{
+    auto cap = audioProcessor.getCaptureEngine().getCompletedPreview();
+    if (! cap.has_value() || ! cap->isValid())
+        return;
+
+    auto& player = audioProcessor.getAuditionPlayer();
+    auto cur = player.getStatus();
+    if (cur.snapshotId == "__local_capture__" && cur.durationSecs > 0.0)
+    {
+        player.seekNormalized (seekNorm);
+        if (! cur.playing)
+            player.togglePlayPause();
+        return;
+    }
+
+    player.loadAndPlayFile ("__local_capture__", "Local Capture", cap->filePath, seekNorm);
+}
+
+void FLintAudioProcessorEditor::handleAuditionSnapshot (const SnapshotInfo& snap, float seekNorm, bool fromPlayButton)
+{
+    if (! snap.hasPreview || snap.previewAudioBlob.isEmpty())
+        return;
+
+    auto& player = audioProcessor.getAuditionPlayer();
+    auto cur = player.getStatus();
+
+    // If clicking the already-loaded snapshot, toggle Play/Pause or seek directly.
+    if (cur.snapshotId == snap.id && cur.durationSecs > 0.0)
+    {
+        if (fromPlayButton)
+            player.togglePlayPause();
+        else
+        {
+            player.seekNormalized (seekNorm);
+            if (! cur.playing)
+                player.togglePlayPause();
+        }
+        return;
+    }
+
+    // For seamless A/B switching: if another preview is actively playing and the user clicked Play,
+    // keep the same relative playhead position!
+    float startNorm = (seekNorm >= 0.0f) ? seekNorm : (cur.playing ? cur.normalizedPos : 0.0f);
+    juce::String label = "#" + snap.id.substring (0, 8) + " (" + snap.author + ")";
+
+    auto it = materializedBlobPaths.find (snap.previewAudioBlob);
+    if (it != materializedBlobPaths.end() && juce::File (it->second).existsAsFile())
+    {
+        player.loadAndPlayFile (snap.id, label, it->second, startNorm);
+        return;
+    }
+
+    auto binding = audioProcessor.getLocalBinding();
+    if (! binding.has_value())
+        return;
+
+    // Show immediate loading indicator on the clicked snapshot
+    timelineList.updateAuditionPlayback (snap.id, false, true, startNorm);
+    setToast ("Fetching audio preview for #" + snap.id.substring (0, 8) + "...", palette::accent);
+
+    juce::String fileName = "preview_" + snap.id.substring (0, 8) + ".flac";
+    audioProcessor.getDaemonClient().getBlobPath (binding->sessionId, snap.previewAudioBlob, fileName,
+                                                  [sp = safeThis, snapId = snap.id, blobHash = snap.previewAudioBlob, label, startNorm] (DaemonClient::Result<juce::String> res)
+    {
+        if (sp == nullptr) return;
+        if (! res.ok)
+        {
+            sp->setToast ("Could not fetch preview: " + res.error.message, palette::danger);
+            return;
+        }
+        sp->clearToast();
+        sp->materializedBlobPaths[blobHash] = res.value;
+        sp->audioProcessor.getAuditionPlayer().loadAndPlayFile (snapId, label, res.value, startNorm);
+    });
+}
+
+void FLintAudioProcessorEditor::updateCaptureUiState()
+{
+    auto& cap = audioProcessor.getCaptureEngine();
+    auto st   = cap.getState();
+
+    const bool hasReady = (st == AudioCaptureEngine::State::Ready);
+    if (hasReady)
+    {
+        if (auto p = cap.getCompletedPreview(); p.has_value())
+            capturedWaveform.setPeaks (p->peaks);
+    }
+
+    capturedWaveform.setVisible (hasReady);
+    discardPreviewBtn.setVisible (hasReady);
+    captureStatusLabel.setVisible (st == AudioCaptureEngine::State::Armed
+                                   || st == AudioCaptureEngine::State::Recording
+                                   || st == AudioCaptureEngine::State::Finalizing);
+
+    switch (st)
+    {
+        case AudioCaptureEngine::State::Idle:
+            styleSecondaryButton (recPreviewBtn);
+            recPreviewBtn.setButtonText ("Rec Preview");
+            break;
+
+        case AudioCaptureEngine::State::Armed:
+            styleDangerButton (recPreviewBtn);
+            recPreviewBtn.setButtonText ("Cancel Arm");
+            captureStatusLabel.setColour (juce::Label::textColourId, palette::warning);
+            captureStatusLabel.setText ("Armed — press Play in FL Studio (starts on next bar)", juce::dontSendNotification);
+            break;
+
+        case AudioCaptureEngine::State::Recording:
+            styleDangerButton (recPreviewBtn);
+            recPreviewBtn.setButtonText ("Stop Rec");
+            captureStatusLabel.setColour (juce::Label::textColourId, palette::danger.brighter (0.25f));
+            captureStatusLabel.setText ("Recording preview: " + juce::String (cap.getRecordedSeconds(), 1) + "s"
+                                            + (cap.didOverflow() ? " (buffer overflow)" : ""),
+                                        juce::dontSendNotification);
+            break;
+
+        case AudioCaptureEngine::State::Finalizing:
+            styleSecondaryButton (recPreviewBtn);
+            recPreviewBtn.setButtonText ("Encoding...");
+            captureStatusLabel.setColour (juce::Label::textColourId, palette::accent);
+            captureStatusLabel.setText ("Encoding FLAC preview & waveform peaks...", juce::dontSendNotification);
+            break;
+
+        case AudioCaptureEngine::State::Ready:
+            styleSecondaryButton (recPreviewBtn);
+            recPreviewBtn.setButtonText ("Re-record");
+            break;
+    }
 }
 
 // =============================================================================
@@ -1422,7 +1713,44 @@ void FLintAudioProcessorEditor::resized()
         }
         pushNoteEditor.setBounds (pushRow);
 
-        area.removeFromTop (8);
+        area.removeFromTop (6);
+
+        // Phase 5: Bar-synced preview capture row
+        auto recRow = area.removeFromTop (28);
+        captureBarsBox.setBounds (recRow.removeFromLeft (86));
+        recRow.removeFromLeft (6);
+        recPreviewBtn.setBounds (recRow.removeFromLeft (98));
+        recRow.removeFromLeft (6);
+
+        if (capturedWaveform.isVisible())
+        {
+            discardPreviewBtn.setBounds (recRow.removeFromRight (24));
+            recRow.removeFromRight (4);
+            capturedWaveform.setBounds (recRow);
+        }
+        else if (captureStatusLabel.isVisible())
+        {
+            captureStatusLabel.setBounds (recRow);
+        }
+
+        // Phase 5: Audition A/B footer bar (docked at bottom of Timeline tab when active)
+        if (auditionBar.isVisible())
+        {
+            auto barArea = area.removeFromBottom (34);
+            area.removeFromBottom (4);
+            auditionBar.setBounds (barArea);
+
+            auto inner = auditionBar.getLocalBounds().reduced (4, 3);
+            auditionStopBtn.setBounds (inner.removeFromRight (48));
+            inner.removeFromRight (4);
+            auditionPlayPauseBtn.setBounds (inner.removeFromRight (56));
+            inner.removeFromRight (6);
+            loudnessMatchToggle.setBounds (inner.removeFromRight (114));
+            inner.removeFromRight (6);
+            auditionLabel.setBounds (inner);
+        }
+
+        area.removeFromTop (6);
         timelineViewport.setBounds (area);
         timelineList.updateHeightForWidth (juce::jmax (360, area.getWidth() - 12));
     }

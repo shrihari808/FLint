@@ -25,8 +25,8 @@
 | **M1** — Project intelligence | `.flp` parser, musical diff, plugin scanner | `inspect` / `diff` / `check` correct on real projects | ✅ Done (real-project checks pending, see 1.4) |
 | **M2** — P2P engine | Iroh sync, dedup, multi-writer, seeder, prune, rotate | Two-peer tests pass offline + over internet | ✅ Done in code; physical two-machine test pending |
 | **M3** — Daemon server | Background service, localhost API, file watcher, presence | Plugin-free end-to-end flow works through HTTP/WS only | 🔶 Exit check passes (`server_api` test); watcher (3.2) + auto-start/logs (3.3) left |
-| **M4** — Plugin MVP | Plugin connected to daemon: timeline, push/pull, diffs, warnings | Full push → pull loop from inside FL Studio, no UI stutter | ⬜ |
-| **M5** — Audio previews | Bar-synced capture + in-plugin audition | Every push can carry a playable preview | ⬜ |
+| **M4** — Plugin MVP | Plugin connected to daemon: timeline, push/pull, diffs, warnings | Full push → pull loop from inside FL Studio, no UI stutter | 🔶 Done in code; FL Studio host verification (4.5) + 3.2 `/bindings` wiring pending |
+| **M5** — Audio previews | Bar-synced capture + in-plugin audition | Every push can carry a playable preview | 🔶 Done in code (FLAC + `-14 dBFS` A/B); FL Studio audio/dropout verification (5.3) pending |
 | **M8 + M9** — **V1.0** | Real-world testing, installers for Windows **and macOS**, GitHub Releases (9.4), CI, docs | A non-developer collaborator on either OS installs and syncs without help, including a Windows ↔ Mac session | ⬜ |
 | **M6 + M7** — V1.1 | Bar-locked comments, stem fallback, shared crate | Collaborators exchange notes and stems without leaving FL | ⬜ |
 
@@ -224,42 +224,43 @@
 > **Done when:** two people complete a push → pull → edit → push loop entirely inside FL Studio, and reopening the project reconnects automatically.
 
 ### 4.0 — Build & Install Without Admin
-- [ ] Install the built plugin to the **per-user** plugin folder, never a system folder: Windows `%LOCALAPPDATA%\Programs\Common\VST3`; macOS `~/Library/Audio/Plug-Ins/VST3` and `~/Library/Audio/Plug-Ins/Components` (AU)
+- [~] Install the built plugin to the **per-user** plugin folder, never a system folder: Windows `%LOCALAPPDATA%\Programs\Common\VST3` *(done)*; macOS `~/Library/Audio/Plug-Ins/VST3` and `~/Library/Audio/Plug-Ins/Components` (AU) *(pending Mac test)*
 - [x] CMake builds AU on macOS (as well as VST3), as a universal arm64 + x86_64 binary for macOS 11+ *(built in CI on macOS; `auval` passes)*
 - [ ] Confirm FL Studio finds and loads it after a plugin scan, on Windows and on macOS (both VST3 and AU), and that `auval -v aufx Flnt Flnt` passes
 
 ### 4.1 — Processor State & Transport Tracking (`PluginProcessor`)
-- [ ] Ensure `processBlock()` is a transparent, allocation-free stereo passthrough
-- [ ] Track live `AudioPlayHead::PositionInfo` (BPM, time signature, current bar & beat, playing state) into lock-free atomics for the UI and recorder
-- [ ] Persist a random **binding ID** (not the session ID) and plugin role (`Master` vs `Track`) via `getStateInformation()` / `setStateInformation()`. The session ID is a read key (ARCHITECTURE §7), so it must not travel inside `.flp` files people share. The daemon maps binding ID → session locally.
-- [ ] Handle a project opened on a machine with no binding: show "This project was linked to a FLint session on another computer. Join it?"
+- [~] Ensure `processBlock()` is a transparent, allocation-free stereo passthrough *(implemented; verify in FL Studio)*
+- [~] Track live `AudioPlayHead::PositionInfo` (BPM, time signature, current bar & beat, playing state) into lock-free atomics for the UI and recorder *(implemented; verify live readout in FL Studio)*
+- [~] Persist a random **binding ID** (not the session ID) and plugin role (`Master` vs `Track`) via `getStateInformation()` / `setStateInformation()`. Currently maps locally via `plugin_bindings.json`; wire to daemon SQLite `/bindings` once 3.2 finishes.
+- [~] Handle a project opened on a machine with no binding: show "This project was linked to a FLint session on another computer. Join it?" *(implemented; verify by opening `.flp` on a second machine / cleared bindings)*
 
 ### 4.2 — Async Daemon Client (`DaemonClient`)
-- [ ] Read `daemon.json` from the data folder (Windows `%LOCALAPPDATA%\FLint\FLint\data\`, macOS `~/Library/Application Support/dev.FLint.FLint/`) and auto-launch `flint-daemon` if not already running. Note: a plugin inside a sandboxed/hardened host may not be allowed to spawn processes on macOS; prefer the LaunchAgent (3.3) there.
-- [ ] Check `api_version` on connect; show a clear message on mismatch
-- [ ] Run HTTP requests and WebSocket event loop on a dedicated background thread (never on the JUCE Message Thread or Audio Thread)
-- [ ] Marshal incoming WebSocket state updates to the UI safely via `juce::MessageManager::callAsync`
-- [ ] Reconnect with backoff if the daemon restarts; never crash or block FL Studio when the daemon is missing
-- [ ] Multiple FLint instances (several inserts / projects) share one daemon connection model without duplicate work
+- [~] Read `daemon.json` from the data folder (Windows `%LOCALAPPDATA%\FLint\FLint\data\`, macOS `~/Library/Application Support/dev.FLint.FLint/`) and auto-launch `flint-daemon` if not already running *(implemented; verify end-to-end against `flint-daemon serve`)*
+- [~] Check `api_version` on connect; show a clear message on mismatch *(implemented; verify against mismatched daemon)*
+- [~] Run HTTP requests and WebSocket event loop on a dedicated background thread (never on the JUCE Message Thread or Audio Thread) *(implemented over `juce::StreamingSocket`, no `Origin` header)*
+- [~] Marshal incoming WebSocket state updates to the UI safely via `juce::MessageManager::callAsync` *(implemented; verify live events)*
+- [~] Reconnect with backoff if the daemon restarts; never crash or block FL Studio when the daemon is missing *(implemented; verify in 4.5)*
+- [~] Multiple FLint instances (several inserts / projects) share one daemon connection model without duplicate work *(implemented via `SharedResourcePointer<DaemonClient>`; verify with 2+ inserts in FL Studio)*
 
 ### 4.3 — Core Plugin UI (`PluginEditor`)
-- [ ] Build a clean, resizable tabbed panel (`~480×600`) with dark DAW-native styling:
+- [~] Build a clean, resizable tabbed panel (`540×680`) with dark DAW-native styling *(implemented; verify layout & workflows against live daemon)*:
   - **Header bar:** Session name, Copy Invite Ticket button, live Peer Presence pills (`● Alex — Online`, `○ Sam — Offline`), Daemon connection indicator
-  - **Timeline tab:** Unpushed changes banner (live auto-diff from last `Ctrl+S`), Push bar (optional note + Push button), version list showing timestamp, author, note, diff tags, missing-sample warnings, and Pull button
+  - **Timeline tab:** Unpushed changes banner (wired for `flp_modified_on_disk` once 3.2 emits it), Push bar (optional note + Push button), version list showing timestamp, author, note, diff tags, missing-sample warnings, and Pull button
   - **Compatibility tab / banner:** Missing-plugin & FL version mismatch alerts with exact Channel / Mixer Insert callouts
-  - **Session setup view:** "Create Session" (pick project `.flp`/folder) or "Join Session" (paste invite ticket + pick local folder)
-  - **Settings:** display name, prune keep-count, "Share read-only ticket" (for seeders), "Rotate session…"
-- [ ] After Pull: "Open in FL Studio" button (opens the pulled `.flp`) + "Show in Explorer"
+  - **Session setup view:** "Create Session" (pick project `.flp`/folder), "Join Session" (paste invite ticket + pick local folder), or bind existing local session
+  - **Settings:** display name, sync, prune keep-count + dry-run, "Share read-only ticket" (for seeders) + Hide IP, "Rotate session…", About FLint
+- [~] After Pull: "Open in FL Studio" button (opens the pulled `.flp`) + "Show in Folder" *(implemented; verify in FL Studio)*
 
 ### 4.4 — Branches & Divergence
-- [ ] Draw the timeline as a graph using `parent_ids`, so parallel branches are visible
-- [ ] When a push is `diverged_from_latest`, explain it: "Sam pushed v7 while you were working on v5. Your version is a parallel branch."
-- [ ] "Continue from this version" action: pull it and make it the folder's base (FL projects can't be auto-merged, so the user picks which branch continues)
-- [ ] Support recording a manual merge: push with two parents (`--parent a --parent b`) after combining ideas by hand
+- [~] Draw the timeline as a graph using `parent_ids`, so parallel branches are visible *(implemented in `TimelineView.h`; verify on diverged history)*
+- [~] When a push is `diverged_from_latest`, explain it in the status banner *(implemented; verify with concurrent pushes)*
+- [~] "Continue from this version" action: pull it and make it the folder's base, plus "Set as Base" explicit parent override *(implemented; verify)*
+- [ ] Support recording a manual merge: push with two parents (`--parent a --parent b`) after combining ideas by hand *(needs multi-parent field in daemon API + UI picker)*
 
-### 4.5 — Verify
-- [ ] Load plugin, create/join session, save `.flp`, close & reopen FL Studio; session reconnects with zero UI stutters
-- [ ] Kill the daemon while FL Studio is open: plugin shows "reconnecting", FL keeps playing
+### 4.5 — Verify *(pending FL Studio testing)*
+- [ ] Load plugin in FL Studio, create/join session, push & pull, save `.flp`, close & reopen FL Studio; session reconnects with zero UI stutters
+- [ ] Kill `flint-daemon` while FL Studio is playing: plugin shows "Reconnecting…", audio keeps playing cleanly, and plugin reconnects when daemon restarts
+- [ ] Load 2+ FLint instances on separate mixer inserts and confirm shared daemon connection works cleanly with no crashes on close
 
 ---
 
@@ -270,15 +271,21 @@
 > **Done when:** a preview recorded on A plays on B inside FLint, and recording causes no audio dropouts.
 
 ### 5.1 — Lock-Free Audio Capture Engine
-- [ ] Add a `juce::AbstractFifo` lock-free ring buffer in `PluginProcessor`
-- [ ] Support **Bar-Synced Capture**: when armed, wait for DAW playback / next bar boundary (`AudioPlayHead`), record cleanly for N bars (or until Stop), and write a compressed file + downsampled waveform peaks on a background thread
-- [ ] Choose the preview format: FLAC for quality, or Opus/MP3 for size. A 2-minute stereo WAV is about 20 MB and would be re-synced to every collaborator.
-- [ ] Add quick "Record Preview" toggle right next to the Push button in the Timeline tab
+- [~] Add a `juce::AbstractFifo` lock-free ring buffer in `PluginProcessor` (`AudioCaptureEngine`, zero audio-thread allocations/locks) *(implemented; verify zero dropouts in FL Studio)*
+- [~] Support **Bar-Synced Capture**: when armed, wait for DAW playback / next bar boundary (`AudioPlayHead`), record cleanly for 4/8/16 bars or until Stop, and write a compressed file + 96-bin waveform peaks on a background thread *(implemented; verify bar-alignment accuracy in FL Studio)*
+- [x] Choose the preview format: **16-bit stereo FLAC** (`juce::FlacAudioFormat`, lossless + ~50% smaller than WAV, zero external codec deps, automatic WAV fallback)
+- [~] Add quick "Rec Preview" toggle + bar-length selector + local preview audition/discard right under the Push bar in the Timeline tab *(implemented; verify attach-on-Push)*
 
 ### 5.2 — In-Plugin Waveform Audition Player
-- [ ] Render clickable waveform previews (`preview_peaks`) on each version card in the Timeline
-- [ ] Stream audition audio through `PluginProcessor` (or standalone audio output when the DAW transport is stopped) so collaborators can click-to-play v2 vs v3 directly inside FLint
-- [ ] Loudness-match A/B playback so the louder version doesn't win by default
+- [~] Render clickable waveform previews (`WaveformStrip` from `preview_peaks`) on each version card in the Timeline *(implemented; verify seek & playhead animation)*
+- [~] Stream audition audio through `PluginProcessor` (`AuditionPlayer`, lock-free double-buffered playback fetched via `GET /sessions/{id}/blobs/{hash}/path`, works while DAW transport is stopped and in Standalone) *(implemented; verify in FL Studio)*
+- [~] Loudness-match A/B playback targeting `-14 dBFS` RMS with `-0.5 dBFS` peak ceiling + toggleable `Match -14 dB` switch and position-preserving A/B switching *(implemented; verify A/B level matching & click-free transitions)*
+
+### 5.3 — Verify *(pending FL Studio testing)*
+- [ ] Arm 4-bar / 8-bar capture in FL Studio, hit Play, confirm capture starts cleanly on bar 1, encodes FLAC + peaks, and causes zero audio dropouts or xruns
+- [ ] Push with the captured preview attached; verify preview blob uploads and appears with a waveform on the new Timeline card
+- [ ] Click the waveform to play & seek while FL Studio's transport is stopped; switch between two versions at different mix volumes and confirm `-14 dB` loudness matching + click-free Play/Pause/Stop/Seek
+- [ ] Verify preview recorded on Machine A plays inside FLint on Machine B (fetches blob on demand via `/blobs/{hash}/path`)
 
 ---
 
@@ -345,7 +352,7 @@
 
 ### 9.3 — Licensing & Docs
 - [x] **JUCE licence decided (2026-11-30): open source.** JUCE is used under its AGPLv3 option, so the **plugin is AGPL-3.0-or-later** (`plugin/LICENSE`, SPDX headers in `plugin/Source`); the **daemon stays MIT** (`daemon/LICENSE`) because it doesn't use JUCE and runs as a separate program. Overview for users in the root `LICENSE.md`.
-- [ ] Plugin shows its licence: an *About* panel with "FLint is free software under the GNU AGPL v3, no warranty", a link to the source code, and JUCE's notice (AGPL §5d "Appropriate Legal Notices")
+- [~] Plugin shows its licence: an *About* panel with "FLint is free software under the GNU AGPL v3, no warranty", a link to the source code, and JUCE's notice (AGPL §5d "Appropriate Legal Notices") *(implemented in Settings tab; verify visually)*
 - [ ] Every release links to its exact source (GitHub Releases attach the tagged source archives automatically; mention it in the release notes) — required by the AGPL for anyone who receives the plugin
 - [ ] Contributions: add a short `CONTRIBUTING.md` stating that contributions to `plugin/` are AGPL-3.0-or-later and to `daemon/` are MIT
 - [ ] Legacy `sidecar/` is ISC (its `package.json`); archive it (0.2) rather than relicensing
@@ -390,7 +397,7 @@
 
 | Version | Date | Highlights |
 |---|---|---|
-| *(unreleased)* | 2026-11-30 | Licensing: plugin AGPL-3.0-or-later (JUCE AGPL option), daemon MIT; release plan (9.4). macOS is a V1.0 target: cross-OS sample paths, portable pulled file names, macOS zip junk ignored, macOS per-user plugin folders (AU), owner-only key/token files, AU + universal plugin build, Windows + macOS CI. M3 API server: `flint-daemon serve` (axum HTTP + WebSocket on 127.0.0.1), token/Origin/Host checks, `daemon.json` discovery, jobs, live events from P2P changes, presence, auto-prefetch, API contract in `flint_core::api` + ARCHITECTURE §5.4, two-daemon HTTP test |
+| *(unreleased)* | 2026-11-30 | M4 + M5 plugin implementation (pending FL Studio verification): lock-free `PluginProcessor` transport tracking & `bindingId` state, shared background HTTP/1.1 + WebSocket `DaemonClient`, dark DAW-native tabbed UI (Setup, branch-graph Timeline, Compatibility, Settings + AGPL About), lock-free `AudioCaptureEngine` (bar-synced FLAC + 96-bin peaks), and `-14 dBFS` loudness-matched A/B `AuditionPlayer` with clickable waveform strips. Earlier today: Licensing (plugin AGPL-3.0-or-later, daemon MIT), release plan (9.4), macOS V1.0 support + CI, and M3 `flint-daemon serve` API server |
 | 0.2.1 | 2026-11-25 | 16 review fixes: correct parents via `.flint` records, on-demand downloads, zip folder structure, missing-sample reports, sample-path rewrite, streaming ingest, GC + `prune`, read-only seeders, `rotate`, `--hide-ip`, arrangement + plugin-setting diffs, smarter channel/pattern matching, embedded-sample detection, FL plugin database scan, saved profile, pinned Iroh versions, offline tests |
 | 0.2.0 | 2026-11 | Direction C: Rust workspace, `.flp` parser + musical diff, VST scanner, Iroh sync engine, seeder, JUCE CMake migration |
 | 0.1 | 2026-11 | Node.js + Hypercore sidecar prototype (`sidecar/`, to be archived) |

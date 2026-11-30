@@ -18,9 +18,93 @@ namespace flint
 {
 
 /**
+ * Clickable mirror-bar waveform strip for version preview auditioning.
+ */
+class WaveformStrip : public juce::Component
+{
+public:
+    std::function<void (float /*normalizedPos*/)> onSeekOrPlay;
+
+    void setPeaks (const std::vector<float>& p)
+    {
+        peaks = p;
+        repaint();
+    }
+
+    void setPlaybackState (bool isActive, bool isPlaying, float normPos)
+    {
+        if (active == isActive && playing == isPlaying && std::abs (playhead - normPos) < 0.002f)
+            return;
+        active   = isActive;
+        playing  = isPlaying;
+        playhead = juce::jlimit (0.0f, 1.0f, normPos);
+        repaint();
+    }
+
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        handlePointer (e);
+    }
+
+    void mouseDrag (const juce::MouseEvent& e) override
+    {
+        handlePointer (e);
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        auto bounds = getLocalBounds().toFloat();
+        g.setColour (palette::bgInput);
+        g.fillRoundedRectangle (bounds, 5.0f);
+        g.setColour (active ? palette::accent.withAlpha (0.65f) : palette::border);
+        g.drawRoundedRectangle (bounds.reduced (0.5f), 5.0f, 1.0f);
+
+        auto inner = bounds.reduced (6.0f, 4.0f);
+        const int numBars = peaks.empty() ? 48 : (int) peaks.size();
+        const float slotW = inner.getWidth() / (float) juce::jmax (1, numBars);
+        const float barW  = juce::jmax (1.5f, slotW - 1.2f);
+        const float midY  = inner.getCentreY();
+        const float maxH  = inner.getHeight() * 0.48f;
+
+        for (int i = 0; i < numBars; ++i)
+        {
+            const float normX = ((float) i + 0.5f) / (float) numBars;
+            const float amp   = peaks.empty() ? 0.14f : juce::jlimit (0.08f, 1.0f, peaks[(size_t) i]);
+            const float halfH = juce::jmax (1.5f, amp * maxH);
+            const float x     = inner.getX() + (float) i * slotW;
+
+            const bool played = active && (normX <= playhead);
+            g.setColour (played ? palette::accent : (active ? palette::accent.withAlpha (0.40f) : palette::textMuted.withAlpha (0.65f)));
+            g.fillRoundedRectangle (x, midY - halfH, barW, halfH * 2.0f, 1.0f);
+        }
+
+        if (active)
+        {
+            const float px = inner.getX() + playhead * inner.getWidth();
+            g.setColour (palette::textPrimary);
+            g.fillRect (px - 0.75f, inner.getY(), 1.5f, inner.getHeight());
+        }
+    }
+
+private:
+    void handlePointer (const juce::MouseEvent& e)
+    {
+        if (! onSeekOrPlay || getWidth() <= 12)
+            return;
+        const float norm = juce::jlimit (0.0f, 0.99f, (float) (e.x - 6) / (float) (getWidth() - 12));
+        onSeekOrPlay (norm);
+    }
+
+    std::vector<float> peaks;
+    bool active = false;
+    bool playing = false;
+    float playhead = 0.0f;
+};
+
+/**
  * Draws the branch-aware snapshot timeline using `parent_ids` so parallel branches are
- * clearly visible alongside version cards with diff tags, missing-sample warnings, and
- * Pull / Continue / Set-as-Base actions.
+ * clearly visible alongside version cards with clickable waveform previews, diff tags,
+ * missing-sample warnings, and Pull / Continue / Set-as-Base actions.
  */
 class TimelineListComponent : public juce::Component
 {
@@ -30,6 +114,7 @@ public:
         std::function<void (const SnapshotInfo&)> onPull;
         std::function<void (const SnapshotInfo&)> onContinueFrom;
         std::function<void (const SnapshotInfo&)> onSelectBase;
+        std::function<void (const SnapshotInfo&, float /*seekNorm*/, bool /*fromPlayButton*/)> onAudition;
     };
 
     explicit TimelineListComponent (Callbacks cbs) : callbacks (std::move (cbs)) {}
@@ -112,9 +197,21 @@ public:
             rowComponents.add (card);
         }
 
+        updateAuditionPlayback (auditionSnapshotId, auditionPlaying, auditionLoading, auditionNormPos);
         updateHeightForWidth (juce::jmax (380, getWidth()));
         resized();
         repaint();
+    }
+
+    void updateAuditionPlayback (const juce::String& activeSnapshotId, bool playing, bool loading, float normPos)
+    {
+        auditionSnapshotId = activeSnapshotId;
+        auditionPlaying    = playing;
+        auditionLoading    = loading;
+        auditionNormPos    = normPos;
+
+        for (auto* card : rowComponents)
+            card->updateAuditionState (activeSnapshotId, playing, loading, normPos);
     }
 
     void updateHeightForWidth (int width)
@@ -162,7 +259,6 @@ public:
             return;
         }
 
-        // Draw branch graph rail on the left
         auto laneX = [] (int lane) -> float { return 14.0f + (float) lane * 11.0f; };
         auto laneColour = [] (int lane) -> juce::Colour
         {
@@ -175,12 +271,10 @@ public:
             }
         };
 
-        // Map snapshot ID -> center Y
         std::map<juce::String, std::pair<float, float>> nodePos;
         for (const auto& r : rows)
             nodePos[r.snapshot.id] = { laneX (r.lane), (float) r.cardY + 20.0f };
 
-        // Draw edges from each node down to its parent(s)
         for (const auto& r : rows)
         {
             auto from = nodePos[r.snapshot.id];
@@ -209,7 +303,6 @@ public:
             }
         }
 
-        // Draw nodes
         for (const auto& r : rows)
         {
             auto pos = nodePos[r.snapshot.id];
@@ -250,6 +343,8 @@ private:
         int h = 68; // header + buttons row
         if (r.snapshot.note.isNotEmpty())
             h += 20;
+        if (r.snapshot.hasPreview)
+            h += 38;
         int diffLines = juce::jmin (4, r.snapshot.diffSummary.size());
         if (diffLines > 0)
             h += diffLines * 16 + 6;
@@ -267,10 +362,12 @@ private:
             styleSecondaryButton (pullBtn);
             styleSecondaryButton (continueBtn);
             styleSecondaryButton (baseBtn);
+            stylePrimaryButton (playBtn);
 
             pullBtn.setTooltip ("Download this version into a new folder");
             continueBtn.setTooltip ("Pull this version and set it as your active project folder");
             baseBtn.setTooltip ("Use this version as the explicit parent for your next Push");
+            playBtn.setTooltip ("Audition this version's loudness-matched audio preview");
 
             pullBtn.onClick = [this]()
             {
@@ -287,23 +384,68 @@ private:
                 if (callbacks.onSelectBase)
                     callbacks.onSelectBase (data.snapshot);
             };
+            playBtn.onClick = [this]()
+            {
+                if (callbacks.onAudition)
+                    callbacks.onAudition (data.snapshot, -1.0f, true);
+            };
+
+            waveform.setPeaks (data.snapshot.previewPeaks);
+            waveform.onSeekOrPlay = [this] (float normPos)
+            {
+                if (callbacks.onAudition)
+                    callbacks.onAudition (data.snapshot, normPos, false);
+            };
 
             addAndMakeVisible (pullBtn);
             addAndMakeVisible (continueBtn);
             if (writable)
                 addAndMakeVisible (baseBtn);
+
+            if (data.snapshot.hasPreview)
+            {
+                addAndMakeVisible (playBtn);
+                addAndMakeVisible (waveform);
+            }
+        }
+
+        void updateAuditionState (const juce::String& activeSnapshotId, bool playing, bool loading, float normPos)
+        {
+            if (! data.snapshot.hasPreview)
+                return;
+
+            const bool isMine = (activeSnapshotId == data.snapshot.id);
+            waveform.setPlaybackState (isMine, isMine && playing, isMine ? normPos : 0.0f);
+
+            if (isMine && loading)
+                playBtn.setButtonText ("...");
+            else if (isMine && playing)
+                playBtn.setButtonText ("Pause");
+            else
+                playBtn.setButtonText ("Play");
         }
 
         void resized() override
         {
-            auto bottom = getLocalBounds().reduced (10, 8).removeFromBottom (24);
-            pullBtn.setBounds (bottom.removeFromLeft (58));
+            auto inner = getLocalBounds().reduced (10, 8);
+            auto bottom = inner.removeFromBottom (24);
+
+            pullBtn.setBounds (bottom.removeFromLeft (56));
             bottom.removeFromLeft (6);
             continueBtn.setBounds (bottom.removeFromLeft (118));
             if (baseBtn.isVisible())
             {
                 bottom.removeFromLeft (6);
-                baseBtn.setBounds (bottom.removeFromLeft (88));
+                baseBtn.setBounds (bottom.removeFromLeft (86));
+            }
+
+            if (data.snapshot.hasPreview)
+            {
+                inner.removeFromBottom (6);
+                auto waveRow = inner.removeFromBottom (30);
+                playBtn.setBounds (waveRow.removeFromLeft (54));
+                waveRow.removeFromLeft (6);
+                waveform.setBounds (waveRow);
             }
         }
 
@@ -322,7 +464,6 @@ private:
             auto area = getLocalBounds().reduced (10, 8);
             auto topRow = area.removeFromTop (20);
 
-            // Author + timestamp
             auto authorText = data.snapshot.author.isNotEmpty() ? data.snapshot.author : "Producer";
             auto timeText   = formatUnixTime (data.snapshot.createdAt);
             auto shortId    = "#" + data.snapshot.id.substring (0, 8);
@@ -332,7 +473,6 @@ private:
             int authorW = juce::jmin (140, (int) std::ceil (juce::GlyphArrangement::getStringWidth (g.getCurrentFont(), authorText)) + 8);
             g.drawText (authorText, topRow.removeFromLeft (authorW), juce::Justification::centredLeft, true);
 
-            // Badges on the right of topRow
             auto drawPill = [&] (const juce::String& label, juce::Colour bg, juce::Colour fg)
             {
                 g.setFont (juce::Font (juce::FontOptions (10.0f, juce::Font::bold)));
@@ -356,7 +496,6 @@ private:
             else if (data.isBranch)
                 drawPill ("BRANCH", palette::branchCyan.withAlpha (0.22f), palette::branchCyan);
 
-            // Short ID + BPM + time in remaining top space
             juce::String metaLine = shortId;
             if (data.snapshot.bpm > 0.0)
                 metaLine << "  •  " << juce::String (data.snapshot.bpm, 1) << " BPM";
@@ -367,7 +506,6 @@ private:
             g.setColour (palette::textMuted);
             g.drawText (metaLine, topRow, juce::Justification::centredLeft, true);
 
-            // Note line
             if (data.snapshot.note.isNotEmpty())
             {
                 auto noteRow = area.removeFromTop (20);
@@ -376,7 +514,6 @@ private:
                 g.drawText (data.snapshot.note, noteRow, juce::Justification::centredLeft, true);
             }
 
-            // Diff summary lines (up to 4)
             if (! data.snapshot.diffSummary.isEmpty())
             {
                 area.removeFromTop (3);
@@ -393,7 +530,6 @@ private:
                 }
             }
 
-            // Missing samples warning
             if (! data.snapshot.missingSamples.isEmpty())
             {
                 area.removeFromTop (2);
@@ -412,6 +548,8 @@ private:
         juce::TextButton pullBtn     { "Pull" };
         juce::TextButton continueBtn { "Continue from here" };
         juce::TextButton baseBtn     { "Set as Base" };
+        juce::TextButton playBtn     { "Play" };
+        WaveformStrip waveform;
     };
 
     Callbacks callbacks;
@@ -420,6 +558,11 @@ private:
     juce::String activeBaseId;
     juce::String selectedParentId;
     bool canWrite = true;
+
+    juce::String auditionSnapshotId;
+    bool auditionPlaying = false;
+    bool auditionLoading = false;
+    float auditionNormPos = 0.0f;
 };
 
 } // namespace flint

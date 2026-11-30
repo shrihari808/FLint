@@ -70,7 +70,11 @@ const juce::String FLintAudioProcessor::getProgramName (int) { return {}; }
 void FLintAudioProcessor::changeProgramName (int, const juce::String&) {}
 
 //==============================================================================
-void FLintAudioProcessor::prepareToPlay (double, int) {}
+void FLintAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
+{
+    captureEngine.prepare (sampleRate, samplesPerBlock);
+    auditionPlayer.prepare (sampleRate);
+}
 void FLintAudioProcessor::releaseResources() {}
 
 #ifndef JucePlugin_PreferredChannelConfigurations
@@ -106,48 +110,58 @@ void FLintAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
         buffer.clear (i, 0, buffer.getNumSamples());
 
     // Lock-free transport tracking from the DAW playhead.
+    bool hasPlayHead = false;
+    bool isPlayingNow = false;
+    double curBpm = 120.0;
+    int curNum = 4;
+    int curDen = 4;
+    int curBar = 1;
+    double curBeat = 1.0;
+
     if (auto* ph = getPlayHead())
     {
         if (auto pos = ph->getPosition())
         {
+            hasPlayHead  = true;
+            isPlayingNow = pos->getIsPlaying();
             transport.hasValidPosition.store (true, std::memory_order_relaxed);
-            transport.isPlaying.store (pos->getIsPlaying(), std::memory_order_relaxed);
+            transport.isPlaying.store (isPlayingNow, std::memory_order_relaxed);
 
             if (auto bpm = pos->getBpm())
-                transport.bpm.store (*bpm, std::memory_order_relaxed);
+            {
+                curBpm = *bpm;
+                transport.bpm.store (curBpm, std::memory_order_relaxed);
+            }
 
-            int num = 4;
-            int den = 4;
             if (auto ts = pos->getTimeSignature())
             {
-                num = juce::jmax (1, ts->numerator);
-                den = juce::jmax (1, ts->denominator);
-                transport.timeSigNum.store (num, std::memory_order_relaxed);
-                transport.timeSigDen.store (den, std::memory_order_relaxed);
+                curNum = juce::jmax (1, ts->numerator);
+                curDen = juce::jmax (1, ts->denominator);
+                transport.timeSigNum.store (curNum, std::memory_order_relaxed);
+                transport.timeSigDen.store (curDen, std::memory_order_relaxed);
             }
 
             if (auto ppq = pos->getPpqPosition())
             {
                 transport.ppqPosition.store (*ppq, std::memory_order_relaxed);
 
-                int barNum = 1;
                 if (auto barCount = pos->getBarCount())
-                    barNum = (int) *barCount + 1;
+                    curBar = (int) *barCount + 1;
                 else
                 {
-                    const double quartersPerBar = (double) num * (4.0 / (double) den);
+                    const double quartersPerBar = (double) curNum * (4.0 / (double) curDen);
                     if (quartersPerBar > 0.0 && *ppq >= 0.0)
-                        barNum = (int) (*ppq / quartersPerBar) + 1;
+                        curBar = (int) (*ppq / quartersPerBar) + 1;
                 }
-                transport.bar.store (juce::jmax (1, barNum), std::memory_order_relaxed);
+                curBar = juce::jmax (1, curBar);
+                transport.bar.store (curBar, std::memory_order_relaxed);
 
-                double beatInBar = 1.0;
                 if (auto barStart = pos->getPpqPositionOfLastBarStart())
                 {
-                    const double beatScale = (double) den / 4.0;
-                    beatInBar = juce::jmax (0.0, (*ppq - *barStart) * beatScale) + 1.0;
+                    const double beatScale = (double) curDen / 4.0;
+                    curBeat = juce::jmax (0.0, (*ppq - *barStart) * beatScale) + 1.0;
                 }
-                transport.beat.store (beatInBar, std::memory_order_relaxed);
+                transport.beat.store (curBeat, std::memory_order_relaxed);
             }
         }
         else
@@ -155,6 +169,12 @@ void FLintAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
             transport.hasValidPosition.store (false, std::memory_order_relaxed);
         }
     }
+
+    // 1. Feed incoming DAW audio into lock-free capture FIFO BEFORE mixing audition playback.
+    captureEngine.pushAudioBlock (buffer, hasPlayHead, isPlayingNow, curBpm, curNum, curDen, curBar, curBeat);
+
+    // 2. Mix loudness-matched audition preview playback (zero allocations, zero locks).
+    auditionPlayer.mixIntoOutput (buffer);
 }
 
 //==============================================================================

@@ -9,6 +9,8 @@
 
 #include <JuceHeader.h>
 #include "DaemonClient.h"
+#include "AudioCaptureEngine.h"
+#include "AuditionPlayer.h"
 #include <atomic>
 #include <optional>
 
@@ -74,6 +76,8 @@ public:
     // FLint state, transport & shared daemon client
 
     flint::DaemonClient& getDaemonClient() { return *daemonClient; }
+    flint::AudioCaptureEngine& getCaptureEngine() { return captureEngine; }
+    flint::AuditionPlayer& getAuditionPlayer() { return auditionPlayer; }
     TransportSnapshot getTransportSnapshot() const;
 
     PluginRole getPluginRole() const;
@@ -114,6 +118,10 @@ private:
 
     // Shared across all FLint instances so multiple mixer inserts share one daemon connection.
     juce::SharedResourcePointer<flint::DaemonClient> daemonClient;
+
+    // Lock-free bar-synced preview capture & loudness-matched audition player (Phase 5).
+    flint::AudioCaptureEngine captureEngine;
+    flint::AuditionPlayer auditionPlayer;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (FLintAudioProcessor)
 };

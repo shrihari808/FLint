@@ -1017,16 +1017,27 @@ void DaemonClient::pushSession (const juce::String& sessionId,
                                 const juce::String& flpPath,
                                 const juce::String& note,
                                 const juce::String& parentSnapshotId,
+                                const juce::String& previewAudioPath,
+                                const std::vector<float>& previewPeaks,
                                 std::function<void (Result<juce::String>)> cb)
 {
     auto alive = aliveFlag;
-    enqueueHttp ([this, alive, sessionId, flpPath, note, parentSnapshotId, cb = std::move (cb)]() mutable
+    enqueueHttp ([this, alive, sessionId, flpPath, note, parentSnapshotId, previewAudioPath, previewPeaks, cb = std::move (cb)]() mutable
     {
         auto* body = new juce::DynamicObject();
         body->setProperty ("flp_path", flpPath);
         body->setProperty ("note", note);
         if (parentSnapshotId.isNotEmpty())
             body->setProperty ("parent", parentSnapshotId);
+        if (previewAudioPath.isNotEmpty())
+        {
+            body->setProperty ("preview_audio_path", previewAudioPath);
+            juce::Array<juce::var> peaksArr;
+            peaksArr.ensureStorageAllocated ((int) previewPeaks.size());
+            for (float pk : previewPeaks)
+                peaksArr.add (pk);
+            body->setProperty ("preview_peaks", peaksArr);
+        }
 
         auto resp = performHttpRequest (getActiveDaemonInfo(), "POST", "/sessions/" + sessionId + "/push",
                                         juce::JSON::toString (juce::var (body), true));
@@ -1038,6 +1049,42 @@ void DaemonClient::pushSession (const juce::String& sessionId,
             if (auto* obj = parsed.getDynamicObject())
             {
                 res.value = obj->getProperty ("job_id").toString();
+                res.ok    = res.value.isNotEmpty();
+            }
+        }
+        if (! res.ok)
+            res.error = parseApiErrorFromResponse (resp.statusCode, resp.body, resp.transportError);
+
+        juce::MessageManager::callAsync ([alive, cb = std::move (cb), res = std::move (res)]() mutable
+        {
+            if (alive->load() && cb)
+                cb (std::move (res));
+        });
+    });
+}
+
+void DaemonClient::getBlobPath (const juce::String& sessionId,
+                                const juce::String& blobHash,
+                                const juce::String& fileName,
+                                std::function<void (Result<juce::String>)> cb)
+{
+    auto alive = aliveFlag;
+    enqueueHttp ([this, alive, sessionId, blobHash, fileName, cb = std::move (cb)]() mutable
+    {
+        juce::String path = "/sessions/" + sessionId + "/blobs/" + blobHash + "/path";
+        if (fileName.isNotEmpty())
+            path << "?name=" << juce::URL::addEscapeChars (fileName, true);
+
+        // Allow up to 35s since the daemon may download the blob from a peer on demand.
+        auto resp = performHttpRequest (getActiveDaemonInfo(), "GET", path, {}, 35000);
+        Result<juce::String> res;
+        res.statusCode = resp.statusCode;
+        if (resp.connected && resp.statusCode == 200)
+        {
+            auto parsed = juce::JSON::parse (resp.body);
+            if (auto* obj = parsed.getDynamicObject())
+            {
+                res.value = obj->getProperty ("path").toString();
                 res.ok    = res.value.isNotEmpty();
             }
         }

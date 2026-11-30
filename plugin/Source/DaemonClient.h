@@ -81,7 +81,14 @@ public:
                       const juce::String& flpPath,
                       const juce::String& note,
                       const juce::String& parentSnapshotId,
+                      const juce::String& previewAudioPath,
+                      const std::vector<float>& previewPeaks,
                       std::function<void (Result<juce::String /*jobId*/>)> cb);
+
+    void getBlobPath (const juce::String& sessionId,
+                      const juce::String& blobHash,
+                      const juce::String& fileName,
+                      std::function<void (Result<juce::String /*localPath*/>)> cb);
 
     void pullSession (const juce::String& sessionId,
                       const juce::String& snapshotId,

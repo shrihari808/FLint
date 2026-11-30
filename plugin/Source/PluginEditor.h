@@ -53,6 +53,10 @@ private:
     void handleShare (bool readOnly);
     void handleRotate();
     void handleSaveProfile();
+    void handleRecordPreviewToggle();
+    void handleAuditionSnapshot (const flint::SnapshotInfo& snap, float seekNorm, bool fromPlayButton);
+    void handleAuditionCapturedPreview (float seekNorm);
+    void updateCaptureUiState();
 
     void updateHeaderAndVisibility();
     void updateTimelineView();
@@ -191,8 +195,26 @@ private:
     juce::TextEditor pushNoteEditor;
     juce::TextButton clearBaseBtn    { "Clear base" };
     juce::TextButton pushBtn         { "Push" };
+
+    // Phase 5: Bar-synced preview capture row
+    juce::ComboBox captureBarsBox;
+    juce::TextButton recPreviewBtn   { "Rec Preview" };
+    flint::WaveformStrip capturedWaveform;
+    juce::TextButton discardPreviewBtn { "x" };
+    juce::Label captureStatusLabel;
+
+    // Phase 5: Audition A/B footer bar
+    juce::Component auditionBar;
+    juce::Label auditionLabel;
+    juce::TextButton auditionPlayPauseBtn { "Pause" };
+    juce::TextButton auditionStopBtn      { "Stop" };
+    juce::ToggleButton loudnessMatchToggle { "Match -14 dB" };
+
     juce::Viewport timelineViewport;
     flint::TimelineListComponent timelineList;
+
+    // Local cache: blob hash -> materialized local path (avoids repeated /blobs fetches during A/B)
+    std::map<juce::String, juce::String> materializedBlobPaths;
 
     // Tab 2: Compatibility
     juce::Component compatTab;

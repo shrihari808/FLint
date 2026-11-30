@@ -59,6 +59,10 @@ juce_generate_juce_header(FLint)
 
 target_sources(FLint
     PRIVATE
+        Source/AudioCaptureEngine.h
+        Source/AudioCaptureEngine.cpp
+        Source/AuditionPlayer.h
+        Source/AuditionPlayer.cpp
         Source/DaemonTypes.h
         Source/DaemonClient.h
         Source/DaemonClient.cpp
@@ -74,6 +78,7 @@ target_compile_definitions(FLint
     PUBLIC
         JUCE_WEB_BROWSER=0
         JUCE_USE_CURL=0
+        JUCE_USE_FLAC=1
         JUCE_VST3_CAN_REPLACE_VST2=0
 )
 
