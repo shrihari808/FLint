@@ -3,7 +3,7 @@
 
 > See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full system design, data model, IPC contract, security model (§7) and disk-usage model (§8).
 >
-> **Current version:** daemon `0.2.1` · **Last updated:** 2026-11-30 · **Current milestone:** M4 (plugin MVP) — M3 done in code; presence and macOS login start still to be seen on real machines
+> **Current version:** daemon `0.2.1` · **Last updated:** 2026-12-01 · **Current milestone:** M3–M5 done in code and green in CI (Windows + macOS). **Next:** verify the plugin inside FL Studio (4.5, 5.3), real-project checks (1.4) and the two-machine test (2.5)
 
 ---
 
@@ -58,6 +58,8 @@
   `cargo test --workspace --config 'profile.dev.package."*".opt-level=2'`
   The MSVC toolchain does not need this.
 - [ ] Add a `daemon/README.md` "Building" section covering both toolchains
+- [x] **The work laptop can't build the plugin** (no Visual Studio C++ workload, no admin rights). Plugin changes made there are compiled by CI on Windows and macOS; FL Studio testing happens on the personal computer.
+- [x] **CI note:** GitHub's macOS runners sometimes cancel a job for lack of capacity ("job was not acquired by Runner"). That is not a code failure: re-run the failed job.
 
 ---
 
@@ -138,7 +140,7 @@
 - [x] Track each folder's base version in `.flint/<session_id>.json`; parent = `--parent` → folder record → newest; diff against the real parent; flag `diverged_from_latest` *(v0.2.1)*
 - [x] Implement `upsert_comment()` (`comments/<snapshot_id>/<ulid>`) and `add_crate_item()` (`crate/<ulid>`)
 - [x] Saved display name: `flint-daemon profile set --name` *(v0.2.1)*
-- [ ] **Live peer presence**: corrected, this was marked done before but is *not implemented*. `subscribe_session()` exposes raw `LiveEvent::NeighborUp/Down`; nothing turns them into "Alex is online". Moved to Phase 3.4.
+- [x] **Live peer presence**: implemented in the daemon server (3.4: presence state, `peer_presence` events, heartbeat, `syncing`)
 
 ### 2.3 — Optional Always-On Seeder Mode
 - [x] Add `flint-daemon seeder` headless mode (`--data-dir <path>`)
@@ -245,12 +247,14 @@
 
 ### 4.3 — Core Plugin UI (`PluginEditor`)
 - [~] Build a clean, resizable tabbed panel (`540×680`) with dark DAW-native styling *(implemented; verify layout & workflows against live daemon)*:
-  - **Header bar:** Session name, Copy Invite Ticket button, live Peer Presence pills (`● Alex — Online`, `○ Sam — Offline`), Daemon connection indicator
-  - **Timeline tab:** Unpushed changes banner (wired for `flp_modified_on_disk` once 3.2 emits it), Push bar (optional note + Push button), version list showing timestamp, author, note, diff tags, missing-sample warnings, and Pull button
+  - **Header bar:** Session name, Copy Invite Ticket button, live Peer Presence pills (`● Alex — Online`, `— Syncing` while downloading from them, `○ Sam — Offline`), Daemon connection indicator
+  - **Timeline tab:** Unpushed changes banner (from `flp_modified_on_disk`, matched by `binding_id`, and loaded from `GET /bindings/{id}` when the view opens), Push bar (optional note + Push button), version list showing timestamp, author, note, diff tags, missing-sample warnings, and Pull button
   - **Compatibility tab / banner:** Missing-plugin & FL version mismatch alerts with exact Channel / Mixer Insert callouts
   - **Session setup view:** "Create Session" (pick project `.flp`/folder), "Join Session" (paste invite ticket + pick local folder), or bind existing local session
   - **Settings:** display name, sync, prune keep-count + dry-run, "Share read-only ticket" (for seeders) + Hide IP, "Rotate session…", About FLint
 - [~] After Pull: "Open in FL Studio" button (opens the pulled `.flp`) + "Show in Folder" *(implemented; verify in FL Studio)*
+- [ ] Show download progress from `sync_progress` (peer, files, bytes; parsed in `DaemonTypes.h` but not displayed). Note that auto-prefetch downloads after every collaborator push, so prefer a quiet status line over toasts.
+- [ ] Settings tab: use `GET/PUT /settings` for **Start FLint at login** (`auto_start`) and the automatic prune keep-count (`auto_prune_keep`); show the log folder (`log_dir`) for bug reports
 
 ### 4.4 — Branches & Divergence
 - [~] Draw the timeline as a graph using `parent_ids`, so parallel branches are visible *(implemented in `TimelineView.h`; verify on diverged history)*
@@ -314,7 +318,7 @@
 - [ ] Build **Crate tab** listing shared stems, MIDI files, and presets with BPM, bar length, author, and mini-waveform audition
 - [ ] Support **drag-and-drop INTO** FLint (`juce::FileDragAndDropTarget`) to share any WAV, MIDI, or `.fst`/`.fxp` preset via `iroh-blobs`
 - [ ] Support **drag-and-drop OUT OF** FLint (`juce::DragAndDropContainer::performExternalDragDropOfFiles`) onto FL Studio's Playlist, Channel Rack, or Mixer
-- [ ] Ensure `GET /blobs/:hash/path` materializes dragged files with descriptive filenames (e.g. `Ch5_RC20_Guitar_132bpm_8bars.wav`) so FL Studio names the clip cleanly on drop
+- [ ] Ensure `GET /sessions/{id}/blobs/{hash}/path?name=...` materializes dragged files with descriptive filenames (e.g. `Ch5_RC20_Guitar_132bpm_8bars.wav`) so FL Studio names the clip cleanly on drop
 - [ ] Crate items keep their files through `prune` (already true in v0.2.1); add "remove from crate" for cleanup
 
 ---
@@ -398,6 +402,7 @@
 
 | Version | Date | Highlights |
 |---|---|---|
+| *(unreleased)* | 2026-12-01 | Plugin registers its bindings with the daemon (`PUT/GET/DELETE /bindings/{id}`; `plugin_bindings.json` kept as a local cache, migrated on first connect), save notifications matched by `binding_id`, unpushed banner loaded on open, "Syncing" peer pills. Compiled in CI on Windows + macOS; not yet run in FL Studio |
 | *(unreleased)* | 2026-11-30 | M4 + M5 plugin implementation (pending FL Studio verification): lock-free `PluginProcessor` transport tracking & `bindingId` state, shared background HTTP/1.1 + WebSocket `DaemonClient`, dark DAW-native tabbed UI (Setup, branch-graph Timeline, Compatibility, Settings + AGPL About), lock-free `AudioCaptureEngine` (bar-synced FLAC + 96-bin peaks), and `-14 dBFS` loudness-matched A/B `AuditionPlayer` with clickable waveform strips. M3 complete in code: project bindings API + save watcher with live unpushed diff, auto-prune, settings API, OS-level instance lock, rotating log files, start at login (Windows/macOS/Linux), presence heartbeat + `syncing`, `sync_progress`. Earlier today: Licensing: plugin AGPL-3.0-or-later (JUCE AGPL option), daemon MIT; release plan (9.4). macOS is a V1.0 target: cross-OS sample paths, portable pulled file names, macOS zip junk ignored, macOS per-user plugin folders (AU), owner-only key/token files, AU + universal plugin build, Windows + macOS CI. M3 API server: `flint-daemon serve` (axum HTTP + WebSocket on 127.0.0.1), token/Origin/Host checks, `daemon.json` discovery, jobs, live events from P2P changes, presence, auto-prefetch, API contract in `flint_core::api` + ARCHITECTURE §5.4, two-daemon HTTP test |
 | 0.2.1 | 2026-11-25 | 16 review fixes: correct parents via `.flint` records, on-demand downloads, zip folder structure, missing-sample reports, sample-path rewrite, streaming ingest, GC + `prune`, read-only seeders, `rotate`, `--hide-ip`, arrangement + plugin-setting diffs, smarter channel/pattern matching, embedded-sample detection, FL plugin database scan, saved profile, pinned Iroh versions, offline tests |
 | 0.2.0 | 2026-11 | Direction C: Rust workspace, `.flp` parser + musical diff, VST scanner, Iroh sync engine, seeder, JUCE CMake migration |
