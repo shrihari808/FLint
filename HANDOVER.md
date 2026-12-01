@@ -1,6 +1,6 @@
 # FLint — Context Handover
 
-*Written 2026-12-01 at `main` = `54228aa`; updated the same day for the first beta release (branch `release-prep`, version `0.3.0-beta.1`). Read this first, then [`FLint_Dev_Checklist.md`](FLint_Dev_Checklist.md) (what's done / left) and [`ARCHITECTURE.md`](ARCHITECTURE.md) (design, API contract in §5.4).*
+*Written 2026-12-01 at `main` = `54228aa`; updated the same day: **`v0.3.0-beta.1` is published** (https://github.com/shrihari808/FLint/releases/tag/v0.3.0-beta.1), `main` = `e7e8d08` (the tagged commit). Read this first, then [`FLint_Dev_Checklist.md`](FLint_Dev_Checklist.md) (what's done / left) and [`ARCHITECTURE.md`](ARCHITECTURE.md) (design, API contract in §5.4).*
 
 ## 1. What FLint is
 
@@ -21,9 +21,9 @@ Platforms: **Windows and macOS (Apple Silicon + Intel) are both V1.0 targets**, 
 | M4 plugin MVP | Done in code, builds in CI; **never run inside FL Studio** (4.5) |
 | M5 audio previews | Done in code, builds in CI; **never run inside FL Studio** (5.3) |
 | M6/M7 comments, stem crate | V1.1, not started |
-| M8/M9 real-world testing, installers, releases | Release pipeline written for `v0.3.0-beta.1` (installers, release workflow, notices, docs); not yet run. Real-world testing not started |
+| M8/M9 real-world testing, installers, releases | First beta `v0.3.0-beta.1` **published** as a GitHub pre-release (unsigned Windows installer, macOS zip + install scripts, Linux seeder builds). Installers not yet tried on real machines; real-world testing not started |
 
-**Release plan in progress:** everything is developed on the work laptop and verified by CI; the owner installs the published beta at home and tests every feature there. Steps: push `release-prep` → CI green → push branch `release/v0.3.0-beta.1` for a **dry run** of `release.yml` (builds every download as workflow artifacts, publishes nothing) → merge to `main` → push tag `v0.3.0-beta.1` (publishes a public GitHub pre-release; confirm with the owner first) → owner installs and tests; fixes ship as `v0.3.0-beta.2`, ... (bump `VERSION` **and** `daemon/Cargo.toml`).
+**Releases:** develop on the work laptop, verify with CI, then: push a `release/v<version>` branch for a **dry run** of `release.yml` (builds every download as workflow artifacts, publishes nothing) → fast-forward `main` → push tag `v<version>` (publishes a public GitHub pre-release; ask the owner first). The owner installs the published beta at home and tests with a friend on macOS. Fixes ship as `v0.3.0-beta.2`, … (bump `VERSION` **and** `daemon/Cargo.toml`). The `release-prep` and `release/v0.3.0-beta.1` branches are leftovers from the first release and can be deleted.
 
 CI (`.github/workflows/ci.yml`, runs on every branch push): daemon tests on `windows-latest`, `macos-latest`, `macos-15-intel`; plugin build on Windows and macOS with `auval` on the AU. Last run on `main`: all green.
 
@@ -105,7 +105,7 @@ Run the daemon: `flint-daemon --data-dir <tmp> serve --local-only --port 0` (dat
 
 ## 7. Next steps (in order)
 
-0. **Ship the beta** (see the release plan in §2): CI on `release-prep`, dry run on `release/v0.3.0-beta.1`, fix whatever the first run of `release.yml` / `FLint.iss` / the macOS scripts breaks, merge, and — with the owner's go-ahead — push the tag.
+0. ~~Ship the beta~~ — done: `v0.3.0-beta.1` published 2026-12-01 (dry run and release passed first time). Next is acting on test feedback: collect logs (plugin → Settings → Open Log Folder), fix, release `-beta.2`.
 1. **FL Studio verification** on the personal computer, from the installed beta: checklist 4.5 and 5.3, plus the binding check in §2 above. Also check the installers themselves (per-user install, start at login without a console window, uninstall keeps data) and the Settings "This Computer" card.
 2. **Real-project checks** (1.4): a fixture corpus of 5–10 real projects (two saved on a Mac), the "save twice, diff" noise check, fuzzing the parser.
 3. **Two-machine test** (2.5) on different networks, including presence and a Windows ↔ Mac session.
