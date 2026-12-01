@@ -151,6 +151,51 @@ struct ApiError
     }
 };
 
+/** `GET/PUT /bindings/{binding_id}`: a plugin instance's binding on this machine plus what a
+    push from it would record right now (ARCHITECTURE.md §5.4). */
+struct ProjectStatus
+{
+    juce::String bindingId;
+    juce::String sessionId;
+    juce::String flpPath;
+    bool flpExists = false;
+    juce::String baseSnapshotId;      // what a push would be based on (empty: first push)
+    juce::String latestSnapshotId;
+    bool behindLatest = false;        // someone pushed after the base: a push starts a branch
+    bool unpushedKnown = false;       // false when the daemon couldn't compute the diff (see error)
+    juce::StringArray unpushedChanges; // empty + unpushedKnown: nothing to push
+    juce::String error;
+
+    static ProjectStatus fromVar (const juce::var& v)
+    {
+        ProjectStatus s;
+        if (auto* obj = v.getDynamicObject())
+        {
+            if (auto* b = obj->getProperty ("binding").getDynamicObject())
+            {
+                s.bindingId = b->getProperty ("binding_id").toString();
+                s.sessionId = b->getProperty ("session_id").toString();
+                s.flpPath   = b->getProperty ("flp_path").toString();
+            }
+            s.flpExists = (bool) obj->getProperty ("flp_exists");
+            auto base   = obj->getProperty ("base_snapshot_id");
+            auto latest = obj->getProperty ("latest_snapshot_id");
+            s.baseSnapshotId   = base.isVoid()   ? juce::String() : base.toString();
+            s.latestSnapshotId = latest.isVoid() ? juce::String() : latest.toString();
+            s.behindLatest     = (bool) obj->getProperty ("behind_latest");
+            if (auto* arr = obj->getProperty ("unpushed_changes").getArray())
+            {
+                s.unpushedKnown = true;
+                for (const auto& line : *arr)
+                    s.unpushedChanges.add (line.toString());
+            }
+            auto err = obj->getProperty ("error");
+            s.error = err.isVoid() ? juce::String() : err.toString();
+        }
+        return s;
+    }
+};
+
 struct ProfileInfo
 {
     juce::String displayName;
@@ -241,6 +286,7 @@ struct PeerState
     juce::String flVersion;
     int installedPluginCount = 0;
     bool online = false;
+    bool syncing = false;   // this daemon is downloading files from the peer right now
     bool isSelf = false;
     int64_t updatedAt = 0;
 
@@ -254,6 +300,7 @@ struct PeerState
             p.flVersion            = obj->getProperty ("fl_version").toString();
             p.installedPluginCount = (int) obj->getProperty ("installed_plugin_count");
             p.online               = (bool) obj->getProperty ("online");
+            p.syncing              = (bool) obj->getProperty ("syncing");
             p.isSelf               = (bool) obj->getProperty ("is_self");
             p.updatedAt            = (int64_t) obj->getProperty ("updated_at");
         }
@@ -612,6 +659,12 @@ struct DaemonEvent
     bool remote = false;
     juce::String flpPath;
     juce::StringArray diffSummary;
+    juce::String bindingId;          // flp_modified_on_disk
+    bool syncing = false;            // peer_presence
+    juce::String peerNodeId;         // sync_progress: peer being downloaded from
+    int64_t files = 0;               // sync_progress
+    int64_t bytesDone = 0;           // sync_progress
+    bool finished = false;           // sync_progress
     std::optional<JobInfo> job;
     int64_t droppedCount = 0;
 
@@ -630,6 +683,7 @@ struct DaemonEvent
             ev.nodeId      = obj->getProperty ("node_id").toString();
             ev.displayName = obj->getProperty ("display_name").toString();
             ev.online      = (bool) obj->getProperty ("online");
+            ev.syncing     = (bool) obj->getProperty ("syncing");
         }
         else if (typeStr == "snapshot_received")
         {
@@ -640,8 +694,13 @@ struct DaemonEvent
         }
         else if (typeStr == "sync_progress")
         {
-            ev.type      = Type::SyncProgress;
-            ev.sessionId = obj->getProperty ("session_id").toString();
+            ev.type       = Type::SyncProgress;
+            ev.sessionId  = obj->getProperty ("session_id").toString();
+            auto peer     = obj->getProperty ("peer_node_id");
+            ev.peerNodeId = peer.isVoid() ? juce::String() : peer.toString();
+            ev.files      = (int64_t) obj->getProperty ("files");
+            ev.bytesDone  = (int64_t) obj->getProperty ("bytes_done");
+            ev.finished   = (bool) obj->getProperty ("finished");
         }
         else if (typeStr == "comment_added")
         {
@@ -658,6 +717,7 @@ struct DaemonEvent
             ev.type      = Type::FlpModifiedOnDisk;
             ev.sessionId = obj->getProperty ("session_id").toString();
             ev.flpPath   = obj->getProperty ("flp_path").toString();
+            ev.bindingId = obj->getProperty ("binding_id").toString();
             if (auto* arr = obj->getProperty ("diff_summary").getArray())
                 for (const auto& line : *arr)
                     ev.diffSummary.add (line.toString());

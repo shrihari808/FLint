@@ -15,7 +15,8 @@
 #include <optional>
 
 class FLintAudioProcessor  : public juce::AudioProcessor,
-                             public juce::ChangeBroadcaster
+                             public juce::ChangeBroadcaster,
+                             private flint::DaemonClient::Listener
 {
 public:
     enum class PluginRole
@@ -98,6 +99,20 @@ public:
     void unbindSession();
 
 private:
+    // flint::DaemonClient::Listener: (re)register the binding whenever the daemon connects.
+    void daemonConnectionChanged (flint::DaemonClient::ConnectionState state, const juce::String& detail) override;
+
+    /** Tells the daemon about this instance's binding (PUT /bindings/{id}) so it watches the
+        .flp and sends `flp_modified_on_disk` after each save. No-op until a .flp path is known
+        or while the daemon is disconnected (it runs again on connect). */
+    void registerBindingWithDaemon();
+
+    /** If the .flp carried a binding ID that the plugin's local cache doesn't know but the
+        daemon does, copy the daemon's binding into the cache. */
+    void adoptBindingFromDaemon();
+
+    std::shared_ptr<std::atomic<bool>> aliveFlag = std::make_shared<std::atomic<bool>> (true);
+
     struct TransportAtomics
     {
         std::atomic<double> bpm { 120.0 };

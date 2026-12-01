@@ -25,7 +25,7 @@
 | **M1** — Project intelligence | `.flp` parser, musical diff, plugin scanner | `inspect` / `diff` / `check` correct on real projects | ✅ Done (real-project checks pending, see 1.4) |
 | **M2** — P2P engine | Iroh sync, dedup, multi-writer, seeder, prune, rotate | Two-peer tests pass offline + over internet | ✅ Done in code; physical two-machine test pending |
 | **M3** — Daemon server | Background service, localhost API, file watcher, presence | Plugin-free end-to-end flow works through HTTP/WS only | ✅ Done in code (all items; `server_api` tests). Presence heartbeat and macOS start-at-login still to be checked on real machines |
-| **M4** — Plugin MVP | Plugin connected to daemon: timeline, push/pull, diffs, warnings | Full push → pull loop from inside FL Studio, no UI stutter | 🔶 Done in code; FL Studio host verification (4.5) + 3.2 `/bindings` wiring pending |
+| **M4** — Plugin MVP | Plugin connected to daemon: timeline, push/pull, diffs, warnings | Full push → pull loop from inside FL Studio, no UI stutter | 🔶 Done in code (incl. `/bindings` wiring); FL Studio host verification (4.5) pending |
 | **M5** — Audio previews | Bar-synced capture + in-plugin audition | Every push can carry a playable preview | 🔶 Done in code (FLAC + `-14 dBFS` A/B); FL Studio audio/dropout verification (5.3) pending |
 | **M8 + M9** — **V1.0** | Real-world testing, installers for Windows **and macOS**, GitHub Releases (9.4), CI, docs | A non-developer collaborator on either OS installs and syncs without help, including a Windows ↔ Mac session | ⬜ |
 | **M6 + M7** — V1.1 | Bar-locked comments, stem fallback, shared crate | Collaborators exchange notes and stems without leaving FL | ⬜ |
@@ -232,7 +232,7 @@
 ### 4.1 — Processor State & Transport Tracking (`PluginProcessor`)
 - [~] Ensure `processBlock()` is a transparent, allocation-free stereo passthrough *(implemented; verify in FL Studio)*
 - [~] Track live `AudioPlayHead::PositionInfo` (BPM, time signature, current bar & beat, playing state) into lock-free atomics for the UI and recorder *(implemented; verify live readout in FL Studio)*
-- [~] Persist a random **binding ID** (not the session ID) and plugin role (`Master` vs `Track`) via `getStateInformation()` / `setStateInformation()`. Currently maps locally via `plugin_bindings.json`; wire to daemon SQLite `/bindings` once 3.2 finishes.
+- [~] Persist a random **binding ID** (not the session ID) and plugin role (`Master` vs `Track`) via `getStateInformation()` / `setStateInformation()`. The plugin keeps `plugin_bindings.json` as a fast local cache and registers every bind / move / restore with the daemon (`PUT /bindings/{id}`, again on each daemon connect; `DELETE` on unbind). If the daemon knows a binding the cache doesn't, the plugin adopts it. Save notifications (`flp_modified_on_disk`) are matched by `binding_id`, and the unpushed banner is loaded from `GET /bindings/{id}` when the session view opens. *Compiles in CI; not yet run in FL Studio.*
 - [~] Handle a project opened on a machine with no binding: show "This project was linked to a FLint session on another computer. Join it?" *(implemented; verify by opening `.flp` on a second machine / cleared bindings)*
 
 ### 4.2 — Async Daemon Client (`DaemonClient`)

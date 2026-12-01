@@ -115,6 +115,16 @@ public:
 
     void getJob (const juce::String& jobId, std::function<void (Result<JobInfo>)> cb);
 
+    // Project bindings (ARCHITECTURE.md §5.4). The daemon watches a bound .flp and sends
+    // `flp_modified_on_disk` after each save. `getBinding` answers 404 (res.statusCode) when
+    // this computer has no binding with that ID.
+    void putBinding (const juce::String& bindingId,
+                     const juce::String& sessionId,
+                     const juce::String& flpPath,
+                     std::function<void (Result<ProjectStatus>)> cb);
+    void getBinding (const juce::String& bindingId, std::function<void (Result<ProjectStatus>)> cb);
+    void deleteBinding (const juce::String& bindingId, std::function<void (Result<bool>)> cb);
+
 private:
     struct HttpResponse
     {

@@ -21,9 +21,14 @@ FLintAudioProcessor::FLintAudioProcessor()
                        )
 #endif
 {
+    daemonClient->addListener (this);
 }
 
-FLintAudioProcessor::~FLintAudioProcessor() = default;
+FLintAudioProcessor::~FLintAudioProcessor()
+{
+    aliveFlag->store (false);
+    daemonClient->removeListener (this);
+}
 
 //==============================================================================
 const juce::String FLintAudioProcessor::getName() const
@@ -224,6 +229,9 @@ void FLintAudioProcessor::setStateInformation (const void* data, int sizeInBytes
         pluginRole = restoredRole;
     }
 
+    // Project reopened: make sure the daemon watches it (or learn the binding from the daemon).
+    registerBindingWithDaemon();
+    adoptBindingFromDaemon();
     sendChangeMessage();
 }
 
@@ -295,6 +303,7 @@ void FLintAudioProcessor::bindSession (const juce::String& sessionId,
     b.flpPath    = flpPath;
     b.pullOutDir = pullOutDir;
     flint::LocalBindingsStore::save (b);
+    registerBindingWithDaemon();
     sendChangeMessage();
 }
 
@@ -305,6 +314,7 @@ void FLintAudioProcessor::updateBoundFlpPath (const juce::String& flpPath)
         return;
     existing->flpPath = flpPath;
     flint::LocalBindingsStore::save (*existing);
+    registerBindingWithDaemon();
     sendChangeMessage();
 }
 
@@ -317,8 +327,64 @@ void FLintAudioProcessor::unbindSession()
         bindingId.clear();
     }
     if (oldId.isNotEmpty())
+    {
         flint::LocalBindingsStore::remove (oldId);
+        // Stop the daemon watching the project. Errors are harmless: an unknown ID is ignored.
+        daemonClient->deleteBinding (oldId, nullptr);
+    }
     sendChangeMessage();
+}
+
+//==============================================================================
+void FLintAudioProcessor::daemonConnectionChanged (flint::DaemonClient::ConnectionState state,
+                                                   const juce::String&)
+{
+    if (state != flint::DaemonClient::ConnectionState::Connected)
+        return;
+    registerBindingWithDaemon();
+    adoptBindingFromDaemon();
+}
+
+void FLintAudioProcessor::registerBindingWithDaemon()
+{
+    auto binding = getLocalBinding();
+    if (! binding.has_value() || binding->flpPath.isEmpty())
+        return;
+    if (daemonClient->getConnectionState() != flint::DaemonClient::ConnectionState::Connected)
+        return;
+
+    daemonClient->putBinding (binding->bindingId, binding->sessionId, binding->flpPath,
+                              [] (flint::DaemonClient::Result<flint::ProjectStatus> res)
+    {
+        if (! res.ok)
+            DBG ("FLint: could not register project binding with the daemon: " + res.error.message);
+    });
+}
+
+void FLintAudioProcessor::adoptBindingFromDaemon()
+{
+    const auto id = getBindingId();
+    if (id.isEmpty() || getLocalBinding().has_value())
+        return;
+    if (daemonClient->getConnectionState() != flint::DaemonClient::ConnectionState::Connected)
+        return;
+
+    auto alive = aliveFlag;
+    daemonClient->getBinding (id, [this, alive, id] (flint::DaemonClient::Result<flint::ProjectStatus> res)
+    {
+        // 404 means a collaborator's project: the editor offers to join the session.
+        if (! alive->load() || ! res.ok || res.value.sessionId.isEmpty())
+            return;
+        if (getBindingId() != id || getLocalBinding().has_value())
+            return;
+
+        flint::LocalBinding b;
+        b.bindingId = id;
+        b.sessionId = res.value.sessionId;
+        b.flpPath   = res.value.flpPath;
+        flint::LocalBindingsStore::save (b);
+        sendChangeMessage();
+    });
 }
 
 //==============================================================================

@@ -1293,4 +1293,87 @@ void DaemonClient::getJob (const juce::String& jobId, std::function<void (Result
     });
 }
 
+void DaemonClient::putBinding (const juce::String& bindingId,
+                               const juce::String& sessionId,
+                               const juce::String& flpPath,
+                               std::function<void (Result<ProjectStatus>)> cb)
+{
+    auto alive = aliveFlag;
+    enqueueHttp ([this, alive, bindingId, sessionId, flpPath, cb = std::move (cb)]() mutable
+    {
+        auto* body = new juce::DynamicObject();
+        body->setProperty ("session_id", sessionId);
+        body->setProperty ("flp_path", flpPath);
+        auto resp = performHttpRequest (getActiveDaemonInfo(), "PUT", "/bindings/" + bindingId,
+                                        juce::JSON::toString (juce::var (body), true), 10000);
+        Result<ProjectStatus> res;
+        res.statusCode = resp.statusCode;
+        if (resp.connected && resp.statusCode == 200)
+        {
+            res.ok    = true;
+            res.value = ProjectStatus::fromVar (juce::JSON::parse (resp.body));
+        }
+        else
+        {
+            res.error = parseApiErrorFromResponse (resp.statusCode, resp.body, resp.transportError);
+        }
+        juce::MessageManager::callAsync ([alive, cb = std::move (cb), res = std::move (res)]() mutable
+        {
+            if (alive->load() && cb)
+                cb (std::move (res));
+        });
+    });
+}
+
+void DaemonClient::getBinding (const juce::String& bindingId, std::function<void (Result<ProjectStatus>)> cb)
+{
+    auto alive = aliveFlag;
+    enqueueHttp ([this, alive, bindingId, cb = std::move (cb)]() mutable
+    {
+        auto resp = performHttpRequest (getActiveDaemonInfo(), "GET", "/bindings/" + bindingId, {}, 10000);
+        Result<ProjectStatus> res;
+        res.statusCode = resp.statusCode;
+        if (resp.connected && resp.statusCode == 200)
+        {
+            res.ok    = true;
+            res.value = ProjectStatus::fromVar (juce::JSON::parse (resp.body));
+        }
+        else
+        {
+            res.error = parseApiErrorFromResponse (resp.statusCode, resp.body, resp.transportError);
+        }
+        juce::MessageManager::callAsync ([alive, cb = std::move (cb), res = std::move (res)]() mutable
+        {
+            if (alive->load() && cb)
+                cb (std::move (res));
+        });
+    });
+}
+
+void DaemonClient::deleteBinding (const juce::String& bindingId, std::function<void (Result<bool>)> cb)
+{
+    auto alive = aliveFlag;
+    enqueueHttp ([this, alive, bindingId, cb = std::move (cb)]() mutable
+    {
+        auto resp = performHttpRequest (getActiveDaemonInfo(), "DELETE", "/bindings/" + bindingId, {});
+        Result<bool> res;
+        res.statusCode = resp.statusCode;
+        // 404: the daemon never had it (e.g. bound before it supported bindings). Same outcome.
+        if (resp.connected && (resp.statusCode == 204 || resp.statusCode == 200 || resp.statusCode == 404))
+        {
+            res.ok    = true;
+            res.value = true;
+        }
+        else
+        {
+            res.error = parseApiErrorFromResponse (resp.statusCode, resp.body, resp.transportError);
+        }
+        juce::MessageManager::callAsync ([alive, cb = std::move (cb), res = std::move (res)]() mutable
+        {
+            if (alive->load() && cb)
+                cb (std::move (res));
+        });
+    });
+}
+
 } // namespace flint

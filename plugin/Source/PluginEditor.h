@@ -40,6 +40,8 @@ private:
     // Data refresh & actions
     void refreshAllFromDaemon();
     void refreshSessionState();
+    void refreshProjectStatus();
+    void showUnpushedChanges (const juce::StringArray& lines);
     void refreshSessionsList();
     void refreshProfile();
 

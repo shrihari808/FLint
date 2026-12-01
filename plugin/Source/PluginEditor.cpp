@@ -33,7 +33,9 @@ void FLintAudioProcessorEditor::PresenceStrip::paint (juce::Graphics& g)
     for (const auto& peer : peers)
     {
         auto name = peer.displayName.isNotEmpty() ? peer.displayName : peer.nodeId.substring (0, 8);
-        juce::String label = name + (peer.isSelf ? " (You)" : (peer.online ? " — Online" : " — Offline"));
+        juce::String label = name + (peer.isSelf ? " (You)"
+                                                 : (peer.syncing ? " — Syncing"
+                                                                 : (peer.online ? " — Online" : " — Offline")));
         int textW = (int) std::ceil (juce::GlyphArrangement::getStringWidth (g.getCurrentFont(), label));
         int pillW = textW + 24;
         if (x + pillW > area.getRight())
@@ -739,7 +741,8 @@ void FLintAudioProcessorEditor::daemonEventReceived (const DaemonEvent& event)
                 {
                     if (p.nodeId == event.nodeId)
                     {
-                        p.online = event.online;
+                        p.online  = event.online;
+                        p.syncing = event.syncing;
                         if (event.displayName.isNotEmpty())
                             p.displayName = event.displayName;
                         found = true;
@@ -769,16 +772,15 @@ void FLintAudioProcessorEditor::daemonEventReceived (const DaemonEvent& event)
             break;
 
         case DaemonEvent::Type::FlpModifiedOnDisk:
-            if (mySessionId.isNotEmpty() && event.sessionId == mySessionId)
-            {
-                unpushedDiffLines    = event.diffSummary;
-                unpushedBanner.lines = unpushedDiffLines;
-                unpushedBanner.setVisible (! unpushedDiffLines.isEmpty());
-                unpushedBanner.repaint();
-                resized();
-                repaint();
-            }
+        {
+            // Newer daemons name the binding; several FLint instances can share one session.
+            const bool mine = event.bindingId.isNotEmpty()
+                                ? event.bindingId == audioProcessor.getBindingId()
+                                : (mySessionId.isNotEmpty() && event.sessionId == mySessionId);
+            if (mine)
+                showUnpushedChanges (event.diffSummary);
             break;
+        }
 
         case DaemonEvent::Type::SessionsChanged:
             refreshSessionsList();
@@ -914,11 +916,40 @@ void FLintAudioProcessorEditor::refreshSessionsList()
     });
 }
 
+void FLintAudioProcessorEditor::showUnpushedChanges (const juce::StringArray& lines)
+{
+    unpushedDiffLines    = lines;
+    unpushedBanner.lines = unpushedDiffLines;
+    unpushedBanner.setVisible (! unpushedDiffLines.isEmpty());
+    unpushedBanner.repaint();
+    resized();
+    repaint();
+}
+
+void FLintAudioProcessorEditor::refreshProjectStatus()
+{
+    auto binding = audioProcessor.getLocalBinding();
+    if (! binding.has_value() || binding->flpPath.isEmpty())
+        return;
+
+    audioProcessor.getDaemonClient().getBinding (binding->bindingId,
+                                                 [sp = safeThis, id = binding->bindingId] (DaemonClient::Result<ProjectStatus> res)
+    {
+        if (sp == nullptr || ! res.ok || ! res.value.unpushedKnown)
+            return;
+        if (sp->audioProcessor.getBindingId() != id)
+            return;
+        sp->showUnpushedChanges (res.value.unpushedChanges);
+    });
+}
+
 void FLintAudioProcessorEditor::refreshSessionState()
 {
     auto binding = audioProcessor.getLocalBinding();
     if (! binding.has_value())
         return;
+
+    refreshProjectStatus();
 
     audioProcessor.getDaemonClient().getSessionState (binding->sessionId,
                                                       [sp = safeThis] (DaemonClient::Result<SessionState> res)
