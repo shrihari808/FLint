@@ -45,9 +45,15 @@ impl BindingStore {
         let path = data_dir.join(BINDINGS_FILE);
         let map = match std::fs::read(&path) {
             Ok(raw) => match serde_json::from_slice::<Vec<Binding>>(&raw) {
-                Ok(list) => list.into_iter().map(|b| (b.binding_id.clone(), b)).collect(),
+                Ok(list) => list
+                    .into_iter()
+                    .map(|b| (b.binding_id.clone(), b))
+                    .collect(),
                 Err(err) => {
-                    tracing::warn!("{} is unreadable ({err}); starting with no bindings", path.display());
+                    tracing::warn!(
+                        "{} is unreadable ({err}); starting with no bindings",
+                        path.display()
+                    );
                     let _ = std::fs::rename(&path, path.with_extension("json.bad"));
                     BTreeMap::new()
                 }
@@ -123,7 +129,10 @@ impl StoredSettings {
     }
 
     pub fn save(&self, data_dir: &Path) -> std::io::Result<()> {
-        write_atomic(&data_dir.join(SETTINGS_FILE), &serde_json::to_vec_pretty(self)?)
+        write_atomic(
+            &data_dir.join(SETTINGS_FILE),
+            &serde_json::to_vec_pretty(self)?,
+        )
     }
 }
 
@@ -161,7 +170,10 @@ mod tests {
         assert!(store.upsert(binding("binding-one")).unwrap().is_none());
         assert!(store.upsert(binding("binding-two")).unwrap().is_none());
         assert!(store.upsert(binding("binding-one")).unwrap().is_some());
-        assert_eq!(store.remove("binding-two").unwrap().map(|b| b.binding_id), Some("binding-two".into()));
+        assert_eq!(
+            store.remove("binding-two").unwrap().map(|b| b.binding_id),
+            Some("binding-two".into())
+        );
         let reloaded = BindingStore::load(&dir);
         assert_eq!(reloaded.list(), vec![binding("binding-one")]);
 
@@ -169,7 +181,10 @@ mod tests {
         assert!(BindingStore::load(&dir).list().is_empty());
         assert!(dir.join("bindings.json.bad").exists());
 
-        assert_eq!(StoredSettings::load(&dir).auto_prune_keep, DEFAULT_AUTO_PRUNE_KEEP);
+        assert_eq!(
+            StoredSettings::load(&dir).auto_prune_keep,
+            DEFAULT_AUTO_PRUNE_KEEP
+        );
         StoredSettings { auto_prune_keep: 5 }.save(&dir).unwrap();
         assert_eq!(StoredSettings::load(&dir).auto_prune_keep, 5);
         let _ = std::fs::remove_dir_all(&dir);

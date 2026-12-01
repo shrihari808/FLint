@@ -44,6 +44,8 @@ private:
     void showUnpushedChanges (const juce::StringArray& lines);
     void refreshSessionsList();
     void refreshProfile();
+    void refreshDaemonSettings();
+    void applyDaemonSettings (const flint::DaemonSettings& s);
 
     void handleCreateSession();
     void handleJoinSession();
@@ -120,6 +122,8 @@ private:
 
     flint::DaemonClient::ConnectionState connState = flint::DaemonClient::ConnectionState::Disconnected;
     juce::String connDetail;
+    juce::String downloadStatus;   // e.g. "Downloading 3 files . 12.4 MB" while files arrive for this session
+    juce::String logDirPath;
     flint::ProfileInfo profile;
     std::vector<flint::SessionSummary> availableSessions;
     std::optional<flint::SessionState> sessionState;
@@ -243,6 +247,12 @@ private:
     juce::TextButton rotateBtn       { "Rotate Session..." };
 
     juce::TextButton sourceLinkBtn   { "View Source on GitHub" };
+
+    // "This Computer" section: daemon settings (GET/PUT /settings)
+    juce::ToggleButton autoStartToggle { "Start FLint in the background when I log in" };
+    juce::TextEditor autoPruneEditor;
+    juce::TextButton autoPruneApplyBtn { "Apply" };
+    juce::TextButton openLogsBtn       { "Open Log Folder" };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (FLintAudioProcessorEditor)
 };

@@ -236,15 +236,20 @@ void FLintAudioProcessorEditor::SettingsCardBackdrop::paint (juce::Graphics& g)
     drawSection (96,  116, "Sync & Disk Storage (Keep newest N versions)");
     drawSection (222, 138, "Sharing & Access Control");
     drawSection (370, 140, "About FLint");
+    drawSection (520, 128, "This Computer");
 
     g.setFont (juce::Font (juce::FontOptions (11.5f)));
     g.setColour (palette::textSecondary);
     juce::String aboutText =
-        "FLint plugin v" + juce::String (JucePlugin_VersionString)
+        "FLint plugin v" + juce::String (FLINT_VERSION_STRING)
         + (daemonVersionText.isNotEmpty() ? ("  •  Daemon " + daemonVersionText) : "")
         + "\nFLint plugin is free software under the GNU AGPL v3, with NO WARRANTY.\n"
         + "Built with JUCE (AGPLv3). The separate flint-daemon is licensed under MIT.";
     g.drawFittedText (aboutText, 22, 396, w - 24, 62, juce::Justification::topLeft, 4);
+
+    g.setColour (palette::textSecondary);
+    g.drawText ("newest versions' files kept on this computer (0 = keep all)",
+                22 + 72, 584, w - 24 - 72 - 76, 28, juce::Justification::centredLeft, true);
 }
 
 void FLintAudioProcessorEditor::UnpushedBanner::paint (juce::Graphics& g)
@@ -615,10 +620,67 @@ FLintAudioProcessorEditor::FLintAudioProcessorEditor (FLintAudioProcessor& p)
         juce::URL ("https://github.com/shrihari808/FLint").launchInDefaultBrowser();
     };
 
+    autoStartToggle.setTooltip ("Starts the FLint daemon at login so collaborators' new versions download "
+                                "even when FL Studio is closed. No admin rights needed.");
+    autoStartToggle.onClick = [this]()
+    {
+        const bool wanted = autoStartToggle.getToggleState();
+        audioProcessor.getDaemonClient().putSettings (std::nullopt, wanted,
+                                                      [sp = safeThis, wanted] (DaemonClient::Result<DaemonSettings> res)
+        {
+            if (sp == nullptr)
+                return;
+            if (! res.ok)
+            {
+                sp->setToast ("Could not change start-at-login: " + res.error.message, palette::danger);
+                sp->refreshDaemonSettings();
+                return;
+            }
+            sp->applyDaemonSettings (res.value);
+            sp->setToast (wanted ? "FLint will start when you log in." : "FLint will no longer start at login.",
+                          palette::online);
+        });
+    };
+
+    autoPruneEditor.setInputRestrictions (4, "0123456789");
+    autoPruneEditor.setTooltip ("After each push and each new version from a collaborator, only the newest N "
+                                "versions' files stay on this computer. History is never deleted.");
+    styleSecondaryButton (autoPruneApplyBtn);
+    autoPruneApplyBtn.onClick = [this]()
+    {
+        const int keep = juce::jmax (0, autoPruneEditor.getText().getIntValue());
+        audioProcessor.getDaemonClient().putSettings (keep, std::nullopt,
+                                                      [sp = safeThis, keep] (DaemonClient::Result<DaemonSettings> res)
+        {
+            if (sp == nullptr)
+                return;
+            if (! res.ok)
+            {
+                sp->setToast ("Could not save: " + res.error.message, palette::danger);
+                return;
+            }
+            sp->applyDaemonSettings (res.value);
+            sp->setToast (keep == 0 ? juce::String ("Automatic pruning is off.")
+                                    : "Keeping the newest " + juce::String (keep) + " versions' files.",
+                          palette::online);
+        });
+    };
+
+    styleSecondaryButton (openLogsBtn);
+    openLogsBtn.onClick = [this]()
+    {
+        juce::File dir (logDirPath);
+        if (logDirPath.isNotEmpty() && dir.isDirectory())
+            dir.startAsProcess();
+        else
+            setToast ("Log folder not found yet (is the daemon running?)", palette::warning);
+    };
+
     for (auto* c : std::initializer_list<juce::Component*> {
              &displayNameEditor, &saveNameBtn,
              &syncLatestBtn, &syncAllBtn, &pruneKeepEditor, &pruneDryBtn, &pruneNowBtn,
-             &hideIpToggle, &shareWriteBtn, &shareReadBtn, &rotateBtn, &sourceLinkBtn })
+             &hideIpToggle, &shareWriteBtn, &shareReadBtn, &rotateBtn, &sourceLinkBtn,
+             &autoStartToggle, &autoPruneEditor, &autoPruneApplyBtn, &openLogsBtn })
         settingsContent.addAndMakeVisible (c);
 
     settingsViewport.setViewedComponent (&settingsContent, false);
@@ -765,6 +827,26 @@ void FLintAudioProcessorEditor::daemonEventReceived (const DaemonEvent& event)
             }
             break;
 
+        case DaemonEvent::Type::SyncProgress:
+            if (mySessionId.isNotEmpty() && event.sessionId == mySessionId)
+            {
+                if (event.finished)
+                {
+                    downloadStatus.clear();
+                }
+                else
+                {
+                    static const juce::String dot (juce::CharPointer_UTF8 (" \xc2\xb7 "));
+                    const double mb = (double) event.bytesDone / (1024.0 * 1024.0);
+                    downloadStatus = "Downloading " + juce::String (event.files)
+                                     + (event.files == 1 ? " file" : " files");
+                    if (event.bytesDone > 0)
+                        downloadStatus << dot << juce::String (mb, 1) << " MB";
+                }
+                repaint();
+            }
+            break;
+
         case DaemonEvent::Type::CommentAdded:
         case DaemonEvent::Type::CrateItemAdded:
             if (mySessionId.isNotEmpty() && event.sessionId == mySessionId)
@@ -886,6 +968,7 @@ void FLintAudioProcessorEditor::daemonEventReceived (const DaemonEvent& event)
 void FLintAudioProcessorEditor::refreshAllFromDaemon()
 {
     refreshProfile();
+    refreshDaemonSettings();
     refreshSessionsList();
     refreshSessionState();
 }
@@ -900,6 +983,25 @@ void FLintAudioProcessorEditor::refreshProfile()
         if (! sp->displayNameEditor.hasKeyboardFocus (true))
             sp->displayNameEditor.setText (res.value.displayName, false);
     });
+}
+
+void FLintAudioProcessorEditor::refreshDaemonSettings()
+{
+    audioProcessor.getDaemonClient().getSettings ([sp = safeThis] (DaemonClient::Result<DaemonSettings> res)
+    {
+        if (sp != nullptr && res.ok)
+            sp->applyDaemonSettings (res.value);
+    });
+}
+
+void FLintAudioProcessorEditor::applyDaemonSettings (const DaemonSettings& s)
+{
+    autoStartToggle.setToggleState (s.autoStart, juce::dontSendNotification);
+    autoStartToggle.setEnabled (s.autoStartSupported);
+    if (! autoPruneEditor.hasKeyboardFocus (true))
+        autoPruneEditor.setText (juce::String (s.autoPruneKeep), false);
+    logDirPath = s.logDir;
+    openLogsBtn.setEnabled (logDirPath.isNotEmpty());
 }
 
 void FLintAudioProcessorEditor::refreshSessionsList()
@@ -1550,7 +1652,10 @@ void FLintAudioProcessorEditor::paint (juce::Graphics& g)
     juce::String statusLabel = connDetail;
     switch (connState)
     {
-        case DaemonClient::ConnectionState::Connected:       dotCol = palette::online;  statusLabel = "Connected"; break;
+        case DaemonClient::ConnectionState::Connected:
+            dotCol      = downloadStatus.isNotEmpty() ? palette::accent : palette::online;
+            statusLabel = downloadStatus.isNotEmpty() ? downloadStatus : juce::String ("Connected");
+            break;
         case DaemonClient::ConnectionState::Connecting:      dotCol = palette::accent;  statusLabel = "Connecting..."; break;
         case DaemonClient::ConnectionState::StartingDaemon:  dotCol = palette::accent;  statusLabel = "Starting daemon..."; break;
         case DaemonClient::ConnectionState::VersionMismatch: dotCol = palette::danger;  statusLabel = "Update FLint"; break;
@@ -1819,6 +1924,12 @@ void FLintAudioProcessorEditor::resized()
         // About FLint section (topY = 370, height = 140)
         sourceLinkBtn.setBounds (pad, 466, 180, 28);
 
-        settingsContent.setSize (cw, juce::jmax (settingsTab.getHeight(), 528));
+        // This Computer section (topY = 520, height = 128)
+        autoStartToggle.setBounds (pad, 552, innerW, 24);
+        autoPruneEditor.setBounds (pad, 584, 64, 28);
+        autoPruneApplyBtn.setBounds (pad + innerW - 70, 584, 70, 28);
+        openLogsBtn.setBounds (pad, 616, 150, 28);
+
+        settingsContent.setSize (cw, juce::jmax (settingsTab.getHeight(), 658));
     }
 }

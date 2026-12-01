@@ -3,7 +3,7 @@
 
 > See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full system design, data model, IPC contract, security model (§7) and disk-usage model (§8).
 >
-> **Current version:** daemon `0.2.1` · **Last updated:** 2026-12-01 · **Current milestone:** M3–M5 done in code and green in CI (Windows + macOS). **Next:** verify the plugin inside FL Studio (4.5, 5.3), real-project checks (1.4) and the two-machine test (2.5)
+> **Current version:** daemon `0.2.1` · **Last updated:** 2026-12-01 · **Current milestone:** first beta release `v0.3.0-beta.1` prepared (installers + release workflow, 9.x). **Next:** dry-run the release workflow, publish the beta, then install it and verify the plugin inside FL Studio (4.5, 5.3), real-project checks (1.4) and the two-machine test (2.5)
 
 ---
 
@@ -57,7 +57,7 @@
 - [x] **Machines without Visual Studio C++ (no admin):** Rust works with the `x86_64-pc-windows-gnu` toolchain plus a portable MinGW-w64 GCC. Debug builds must optimise dependencies, because `iroh` also builds as a `cdylib` and the GNU linker otherwise fails with *export ordinal too large*:
   `cargo test --workspace --config 'profile.dev.package."*".opt-level=2'`
   The MSVC toolchain does not need this.
-- [ ] Add a `daemon/README.md` "Building" section covering both toolchains
+- [x] "Building from source" section (both Rust toolchains, CMake plugin build) in the root `README.md`
 - [x] **The work laptop can't build the plugin** (no Visual Studio C++ workload, no admin rights). Plugin changes made there are compiled by CI on Windows and macOS; FL Studio testing happens on the personal computer.
 - [x] **CI note:** GitHub's macOS runners sometimes cancel a job for lack of capacity ("job was not acquired by Runner"). That is not a code failure: re-run the failed job.
 
@@ -202,7 +202,7 @@
 
 ### 3.3 — Daemon Lifecycle
 - [x] Single instance: OS-level lock on `daemon.lock` (std `File::try_lock`, released by the OS on crash). A second `serve`, `seeder` or `session` command on the same data folder exits with "already running (pid, port)" instead of a database error
-- [x] Auto-start on login **without admin**: Windows `HKCU\…\Run` value `FLint`; macOS LaunchAgent `~/Library/LaunchAgents/dev.flint.daemon.plist` (RunAtLoad, no KeepAlive restart loop); Linux XDG autostart entry. `flint-daemon autostart enable|disable|status`, and `PUT /settings {"auto_start": bool}` for the plugin's Settings tab. Registry tested on Windows with a throwaway key; macOS plist written only (takes effect at next login) — **check on a real Mac login**
+- [x] Auto-start on login **without admin**: Windows `HKCU\…\Run` value `FLint`; macOS LaunchAgent `~/Library/LaunchAgents/dev.flint.daemon.plist` (RunAtLoad, no KeepAlive restart loop); Linux XDG autostart entry. `flint-daemon autostart enable|disable|status`, and `PUT /settings {"auto_start": bool}` for the plugin's Settings tab. Login items run **`flintd`**, a second daemon binary built as a Windows GUI-subsystem program, so no console window opens at login; the plugin also prefers `flintd` when it starts the daemon. Registry tested on Windows with a throwaway key; macOS plist written only (takes effect at next login) — **check on a real Mac login**
 - [x] Logs with daily rotation, 14 files kept (`tracing-appender`): `<data folder>\logs\` on Windows, `~/Library/Logs/FLint/` on macOS; FLint at INFO, dependencies at WARN; `flint-daemon logs` prints the folder
 - [x] Clean shutdown (`POST /shutdown` + Ctrl+C): closes WebSockets, stops background tasks, shuts down the node, removes `daemon.json` (tested)
 
@@ -227,7 +227,7 @@
 > **Done when:** two people complete a push → pull → edit → push loop entirely inside FL Studio, and reopening the project reconnects automatically.
 
 ### 4.0 — Build & Install Without Admin
-- [~] Install the built plugin to the **per-user** plugin folder, never a system folder: Windows `%LOCALAPPDATA%\Programs\Common\VST3` *(done)*; macOS `~/Library/Audio/Plug-Ins/VST3` and `~/Library/Audio/Plug-Ins/Components` (AU) *(pending Mac test)*
+- [~] Install the built plugin to the **per-user** plugin folder, never a system folder: Windows `%LOCALAPPDATA%\Programs\Common\VST3` *(done; the release installer does it)*; macOS `~/Library/Audio/Plug-Ins/VST3` and `~/Library/Audio/Plug-Ins/Components` (AU) *(the release's `Install FLint.command` does it; pending Mac test)*
 - [x] CMake builds AU on macOS (as well as VST3), as a universal arm64 + x86_64 binary for macOS 11+ *(built in CI on macOS; `auval` passes)*
 - [ ] Confirm FL Studio finds and loads it after a plugin scan, on Windows and on macOS (both VST3 and AU), and that `auval -v aufx Flnt Flnt` passes
 
@@ -253,8 +253,8 @@
   - **Session setup view:** "Create Session" (pick project `.flp`/folder), "Join Session" (paste invite ticket + pick local folder), or bind existing local session
   - **Settings:** display name, sync, prune keep-count + dry-run, "Share read-only ticket" (for seeders) + Hide IP, "Rotate session…", About FLint
 - [~] After Pull: "Open in FL Studio" button (opens the pulled `.flp`) + "Show in Folder" *(implemented; verify in FL Studio)*
-- [ ] Show download progress from `sync_progress` (peer, files, bytes; parsed in `DaemonTypes.h` but not displayed). Note that auto-prefetch downloads after every collaborator push, so prefer a quiet status line over toasts.
-- [ ] Settings tab: use `GET/PUT /settings` for **Start FLint at login** (`auto_start`) and the automatic prune keep-count (`auto_prune_keep`); show the log folder (`log_dir`) for bug reports
+- [~] Show download progress from `sync_progress` in the header status badge ("Downloading 3 files · 12.4 MB" instead of "Connected"; no toasts, since auto-prefetch downloads after every collaborator push) *(compiles in CI; verify in FL Studio)*
+- [~] Settings tab, "This Computer" card: **Start FLint in the background when I log in** (`PUT /settings {"auto_start"}`), automatic prune keep-count (`auto_prune_keep`, 0 = keep all) and **Open Log Folder** (`log_dir`) *(compiles in CI; verify in FL Studio)*
 
 ### 4.4 — Branches & Divergence
 - [~] Draw the timeline as a graph using `parent_ids`, so parallel branches are visible *(implemented in `TimelineView.h`; verify on diverged history)*
@@ -343,14 +343,16 @@
 
 ### 9.1 — Continuous Integration (GitHub Actions)
 - [x] Daemon job on `windows-latest`, `macos-latest` (Apple Silicon) and `macos-15-intel` (Intel): `cargo test --workspace --locked` (`.github/workflows/ci.yml`; first run passed on all three, 2026-11-30)
-- [ ] Add `cargo fmt --check` and `cargo clippy -- -D warnings` to the daemon job
+- [x] Lint job: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `VERSION` = `daemon/Cargo.toml` version
+- [x] Daemon tests on Linux (`ubuntu-latest`) as well, since seeders run there
 - [x] Plugin job on Windows and macOS: CMake build (JUCE via `FetchContent`), plus `auval` validation of the AU on macOS *(first run passed, 2026-11-30)*
 - [ ] Nightly job running the `--ignored` internet test
-- [ ] Release job: build signed artifacts when a `v*` tag is pushed (details in 9.4)
+- [~] Release workflow `.github/workflows/release.yml` (details in 9.4): builds and packages everything on a `v*` tag (publishes) or a `release/**` branch (dry run, artifacts only). Signing is still to do. *(Not run yet: do a dry run first.)*
 
 ### 9.2 — Installer & Updates
-- [ ] **Windows per-user installer** (no admin): `flint-daemon.exe` → `%LOCALAPPDATA%\Programs\FLint\`, `FLint.vst3` → `%LOCALAPPDATA%\Programs\Common\VST3\`, auto-start entry, uninstaller
-- [ ] **macOS installer** (no admin): signed + notarized `.pkg` (or `.dmg`) installing `flint-daemon` (universal binary via `lipo` of the arm64 and x86_64 builds), `FLint.vst3` and `FLint.component` into `~/Library/...`, and the LaunchAgent; uninstaller script
+- [~] **Windows per-user installer** (no admin), Inno Setup `installer/windows/FLint.iss`: `flint-daemon.exe` + `flintd.exe` → `%LOCALAPPDATA%\Programs\FLint\`, `FLint.vst3` → `%LOCALAPPDATA%\Programs\Common\VST3\`, optional start-at-login (Run → `flintd.exe`), starts the daemon after install, stops it before upgrades, uninstaller (keeps user data) *(built by CI; install not yet tried)*
+- [~] **macOS (beta):** `FLint-<v>-macos-universal.zip` with ad-hoc-signed universal `flint-daemon` + `flintd` (`lipo` of arm64 and x86_64), `FLint.vst3`, `FLint.component`, and `installer/macos/Install FLint.command` / `Uninstall FLint.command` (copy into `~/Library/...`, clear quarantine, write and start the LaunchAgent, refresh the AU cache; no admin) *(built by CI; install not yet tried on a Mac)*
+- [ ] **macOS (V1.0):** signed + notarized per-user `.pkg` or `.dmg` replacing the scripts
 - [ ] Code-sign the executables: Windows Authenticode (avoid SmartScreen "unknown publisher"); macOS Developer ID signing + notarization + stapling (Gatekeeper blocks unsigned plugins and binaries). Needs an Apple Developer account.
 - [ ] Update check: daemon checks GitHub Releases weekly and tells the plugin "Update available"
 - [ ] Data/format versioning: add `schema_version` to snapshot records; newer daemons must read older records (already done for v0.2.1 fields via `serde(default)`); document the policy
@@ -358,19 +360,21 @@
 ### 9.3 — Licensing & Docs
 - [x] **JUCE licence decided (2026-11-30): open source.** JUCE is used under its AGPLv3 option, so the **plugin is AGPL-3.0-or-later** (`plugin/LICENSE`, SPDX headers in `plugin/Source`); the **daemon stays MIT** (`daemon/LICENSE`) because it doesn't use JUCE and runs as a separate program. Overview for users in the root `LICENSE.md`.
 - [~] Plugin shows its licence: an *About* panel with "FLint is free software under the GNU AGPL v3, no warranty", a link to the source code, and JUCE's notice (AGPL §5d "Appropriate Legal Notices") *(implemented in Settings tab; verify visually)*
-- [ ] Every release links to its exact source (GitHub Releases attach the tagged source archives automatically; mention it in the release notes) — required by the AGPL for anyone who receives the plugin
-- [ ] Contributions: add a short `CONTRIBUTING.md` stating that contributions to `plugin/` are AGPL-3.0-or-later and to `daemon/` are MIT
+- [x] Every release links to its exact source: the release notes template (`.github/release-notes.md`) names the tag and commit; GitHub attaches the source archives
+- [x] `CONTRIBUTING.md`: contributions to `plugin/` are AGPL-3.0-or-later, to `daemon/` MIT; checks to run before a pull request
 - [ ] Legacy `sidecar/` is ISC (its `package.json`); archive it (0.2) rather than relicensing
-- [ ] Check the licences of the plugin's other SDKs (VST3 SDK, Apple AU SDK) and list all third-party licences in a `THIRD_PARTY_NOTICES` file shipped with the installers (`cargo about` can generate the Rust part)
-- [ ] `README.md`: install steps, collaborator quickstart, seeder setup, troubleshooting (firewall, "files unavailable" = author offline)
+- [x] `THIRD_PARTY_NOTICES.txt` generated for each release by `scripts/third_party_notices.py`: all ~495 Rust crates (licence + their licence/notice files, deduplicated), JUCE's licence and the bundled VST3 SDK licence. All crates are permissive (MIT / Apache-2.0 / BSD / ISC / Zlib / Unicode) plus one MPL-2.0; shipped in every package
+- [ ] Double-check the AU SDK / Apple and VST3 SDK terms for the signed V1.0 release
+- [x] `README.md`: what FLint is, install (Windows / macOS, SmartScreen / Gatekeeper notes), first session, how it works, building from source; seeder setup in `installer/linux/README-seeder.md` (systemd unit)
+- [ ] Troubleshooting section (firewall, "files unavailable" = author offline, plugin not found by FL Studio) once real testing shows what people hit
 - [ ] Privacy note for users: what is stored where, what seeders can see, how to remove a collaborator
 
 ### 9.4 — Releases & Distribution (GitHub Releases)
 
 > Users download FLint from the repository's **GitHub Releases** page. A release is created by pushing a version tag; CI builds every file and attaches it, so nothing is built on a developer machine.
 
-- [ ] **Versioning:** one version for the daemon, plugin and installers (`daemon/Cargo.toml` workspace version = `plugin/CMakeLists.txt` `project(VERSION)`), semantic versioning. Pre-releases are tagged `vX.Y.Z-beta.N`; CI fails if the tag and the two version numbers disagree.
-- [ ] **Release workflow** (`.github/workflows/release.yml`, on `v*` tags): build on Windows, macOS and Linux runners, then create a GitHub Release (marked *pre-release* for `-beta` tags) with these files:
+- [x] **Versioning:** one version in the root `VERSION` file (now `0.3.0-beta.1`). CMake reads it (numeric part for JUCE, full string as `FLINT_VERSION_STRING`, shown in the plugin's About); `daemon/Cargo.toml` must match (CI lint job + release workflow check it); the release tag must be `v<VERSION>`.
+- [~] **Release workflow** (`.github/workflows/release.yml`, on `v*` tags; dry run on `release/**` branches): builds on Windows, macOS and Linux (x64 + arm64) runners, then creates a GitHub Release (marked *pre-release* for `-beta` versions) with these files *(written; first dry run pending)*:
   | File | Contents |
   |---|---|
   | `FLint-<ver>-windows-x64-setup.exe` | per-user installer: daemon, `FLint.vst3`, auto-start (9.2) |
@@ -378,9 +382,9 @@
   | `flint-daemon-<ver>-linux-x64.tar.gz`, `-linux-arm64.tar.gz` | daemon only, for seeders on a VPS / Raspberry Pi |
   | `flint-daemon-<ver>-windows-x64.zip`, `-macos-universal.tar.gz` | daemon only (seeder / CLI use without the plugin) |
   | `SHA256SUMS` | checksums of every file above |
-- [ ] **Linux seeder builds:** add `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` daemon builds (cross-compile or ARM runner); run the test suite on Linux in CI too
-- [ ] **Release notes:** generated from the Change Log table; always state `api_version` changes and data-format changes ("pulls from older versions still work" or not)
-- [ ] **Beta phase (before signing certificates exist):** publish GitHub *pre-releases* for testers, unsigned. Include a "first launch" note: Windows SmartScreen → *More info → Run anyway*; macOS → ad-hoc signed build (`codesign -s -`) so it runs on Apple Silicon, opened with *right-click → Open* (or `xattr -dr com.apple.quarantine` on the plugin bundles). Testers on both OSes.
+- [x] **Linux seeder builds:** x64 on `ubuntu-latest`, arm64 on the `ubuntu-24.04-arm` runner (release workflow); the test suite runs on Linux in CI
+- [x] **Release notes:** `.github/release-notes.md` template (install steps per OS, first session, downloads table, licence + exact source); add `api_version` / data-format changes to it when they happen
+- [x] **Beta phase (before signing certificates exist):** publish GitHub *pre-releases* for testers, unsigned (macOS builds ad-hoc signed). Include a "first launch" note: Windows SmartScreen → *More info → Run anyway*; macOS → ad-hoc signed build (`codesign -s -`) so it runs on Apple Silicon, opened with *right-click → Open* (or `xattr -dr com.apple.quarantine` on the plugin bundles). Testers on both OSes.
 - [ ] **Signed releases (V1.0):** the release workflow signs and notarizes using secrets stored in GitHub (Apple Developer ID certificate + notarization API key; Windows signing certificate or Azure Trusted Signing). Costs: Apple Developer Program yearly fee; Windows signing certificate or service.
 - [ ] **Update check** (9.2) reads the newest non-pre-release from the GitHub Releases API; beta testers can opt into pre-releases. Notify only (no auto-updater in V1.0).
 - [ ] **Smoke test each release** on a clean Windows and a clean Mac user account: download, install without admin, plugin appears in FL Studio, join a session made on the other OS.
@@ -402,6 +406,7 @@
 
 | Version | Date | Highlights |
 |---|---|---|
+| 0.3.0-beta.1 *(prepared)* | 2026-12-01 | First beta release prepared: `VERSION` file as the single version; windowless `flintd` for login items and plugin launches; Windows Inno Setup per-user installer; macOS zip with install / uninstall scripts; Linux seeder builds; release workflow (`v*` tag → GitHub Release, `release/**` → dry run); generated third-party notices; README, CONTRIBUTING, seeder guide; plugin Settings "This Computer" card (start at login, auto-prune, log folder) and download progress in the header; CI lint (rustfmt + clippy) and Linux tests |
 | *(unreleased)* | 2026-12-01 | Plugin registers its bindings with the daemon (`PUT/GET/DELETE /bindings/{id}`; `plugin_bindings.json` kept as a local cache, migrated on first connect), save notifications matched by `binding_id`, unpushed banner loaded on open, "Syncing" peer pills. Compiled in CI on Windows + macOS; not yet run in FL Studio |
 | *(unreleased)* | 2026-11-30 | M4 + M5 plugin implementation (pending FL Studio verification): lock-free `PluginProcessor` transport tracking & `bindingId` state, shared background HTTP/1.1 + WebSocket `DaemonClient`, dark DAW-native tabbed UI (Setup, branch-graph Timeline, Compatibility, Settings + AGPL About), lock-free `AudioCaptureEngine` (bar-synced FLAC + 96-bin peaks), and `-14 dBFS` loudness-matched A/B `AuditionPlayer` with clickable waveform strips. M3 complete in code: project bindings API + save watcher with live unpushed diff, auto-prune, settings API, OS-level instance lock, rotating log files, start at login (Windows/macOS/Linux), presence heartbeat + `syncing`, `sync_progress`. Earlier today: Licensing: plugin AGPL-3.0-or-later (JUCE AGPL option), daemon MIT; release plan (9.4). macOS is a V1.0 target: cross-OS sample paths, portable pulled file names, macOS zip junk ignored, macOS per-user plugin folders (AU), owner-only key/token files, AU + universal plugin build, Windows + macOS CI. M3 API server: `flint-daemon serve` (axum HTTP + WebSocket on 127.0.0.1), token/Origin/Host checks, `daemon.json` discovery, jobs, live events from P2P changes, presence, auto-prefetch, API contract in `flint_core::api` + ARCHITECTURE §5.4, two-daemon HTTP test |
 | 0.2.1 | 2026-11-25 | 16 review fixes: correct parents via `.flint` records, on-demand downloads, zip folder structure, missing-sample reports, sample-path rewrite, streaming ingest, GC + `prune`, read-only seeders, `rotate`, `--hide-ip`, arrangement + plugin-setting diffs, smarter channel/pattern matching, embedded-sample detection, FL plugin database scan, saved profile, pinned Iroh versions, offline tests |

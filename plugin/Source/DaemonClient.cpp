@@ -330,8 +330,10 @@ juce::File DaemonClient::findDaemonExecutable() const
 
    #if JUCE_WINDOWS
     const juce::String exeName = "flint-daemon.exe";
+    const juce::String backgroundExeName = "flintd.exe";   // same server, no console window
    #else
     const juce::String exeName = "flint-daemon";
+    const juce::String backgroundExeName = "flintd";
    #endif
 
     juce::Array<juce::File> candidates;
@@ -378,8 +380,15 @@ juce::File DaemonClient::findDaemonExecutable() const
     }
 
     for (const auto& c : candidates)
+    {
+        // Installed releases ship `flintd` next to `flint-daemon`: prefer it (it ignores the
+        // `serve` argument and never opens a console window).
+        auto background = c.getSiblingFile (backgroundExeName);
+        if (background.existsAsFile())
+            return background;
         if (c.existsAsFile())
             return c;
+    }
 
     return {};
 }
@@ -1337,6 +1346,64 @@ void DaemonClient::getBinding (const juce::String& bindingId, std::function<void
         {
             res.ok    = true;
             res.value = ProjectStatus::fromVar (juce::JSON::parse (resp.body));
+        }
+        else
+        {
+            res.error = parseApiErrorFromResponse (resp.statusCode, resp.body, resp.transportError);
+        }
+        juce::MessageManager::callAsync ([alive, cb = std::move (cb), res = std::move (res)]() mutable
+        {
+            if (alive->load() && cb)
+                cb (std::move (res));
+        });
+    });
+}
+
+void DaemonClient::getSettings (std::function<void (Result<DaemonSettings>)> cb)
+{
+    auto alive = aliveFlag;
+    enqueueHttp ([this, alive, cb = std::move (cb)]() mutable
+    {
+        auto resp = performHttpRequest (getActiveDaemonInfo(), "GET", "/settings", {});
+        Result<DaemonSettings> res;
+        res.statusCode = resp.statusCode;
+        if (resp.connected && resp.statusCode == 200)
+        {
+            res.ok    = true;
+            res.value = DaemonSettings::fromVar (juce::JSON::parse (resp.body));
+        }
+        else
+        {
+            res.error = parseApiErrorFromResponse (resp.statusCode, resp.body, resp.transportError);
+        }
+        juce::MessageManager::callAsync ([alive, cb = std::move (cb), res = std::move (res)]() mutable
+        {
+            if (alive->load() && cb)
+                cb (std::move (res));
+        });
+    });
+}
+
+void DaemonClient::putSettings (std::optional<int> autoPruneKeep,
+                                std::optional<bool> autoStart,
+                                std::function<void (Result<DaemonSettings>)> cb)
+{
+    auto alive = aliveFlag;
+    enqueueHttp ([this, alive, autoPruneKeep, autoStart, cb = std::move (cb)]() mutable
+    {
+        auto* body = new juce::DynamicObject();
+        if (autoPruneKeep.has_value())
+            body->setProperty ("auto_prune_keep", *autoPruneKeep);
+        if (autoStart.has_value())
+            body->setProperty ("auto_start", *autoStart);
+        auto resp = performHttpRequest (getActiveDaemonInfo(), "PUT", "/settings",
+                                        juce::JSON::toString (juce::var (body), true));
+        Result<DaemonSettings> res;
+        res.statusCode = resp.statusCode;
+        if (resp.connected && resp.statusCode == 200)
+        {
+            res.ok    = true;
+            res.value = DaemonSettings::fromVar (juce::JSON::parse (resp.body));
         }
         else
         {

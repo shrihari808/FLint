@@ -10,7 +10,7 @@
 //! - Adding an endpoint, an optional request field, a response field or an event variant does
 //!   not change the version. Clients must ignore fields and event types they don't know.
 
-use crate::{CompatibilityReport, Comment, CrateItem, CrateItemKind, Snapshot};
+use crate::{Comment, CompatibilityReport, CrateItem, CrateItemKind, Snapshot};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 

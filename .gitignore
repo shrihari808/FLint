@@ -111,3 +111,6 @@ desktop.ini
 ._*
 Thumbs.db
 desktop.ini
+
+# Rust binaries' sources live in src/bin/ (not build output)
+!daemon/crates/*/src/bin/

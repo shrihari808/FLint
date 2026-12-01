@@ -134,7 +134,9 @@ pub enum SessionEvent {
         remote: bool,
         content_ready: bool,
     },
-    ContentReady { content_hash: String },
+    ContentReady {
+        content_hash: String,
+    },
     /// A peer connected for this session (endpoint ID).
     NeighborUp(String),
     /// A peer disconnected (endpoint ID).
@@ -214,7 +216,10 @@ impl SyncNode {
 
     /// Join a session but only ever with read access, even if given a write ticket.
     /// Used by seeders so a compromised seeder machine cannot rewrite session history.
-    pub async fn join_session_read_only(&self, ticket_str: &str) -> Result<(String, String), SyncError> {
+    pub async fn join_session_read_only(
+        &self,
+        ticket_str: &str,
+    ) -> Result<(String, String), SyncError> {
         let ticket = parse_ticket(ticket_str)?;
         let read_only = DocTicket {
             capability: Capability::Read(ticket.capability.id()),
@@ -242,7 +247,10 @@ impl SyncNode {
     }
 
     /// Read the session metadata (`meta/session`) if synced.
-    pub async fn get_session_meta(&self, session_id: &str) -> Result<Option<SessionMeta>, SyncError> {
+    pub async fn get_session_meta(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<SessionMeta>, SyncError> {
         let doc = self.open_session_doc(session_id).await?;
         let Some(entry) = doc
             .get_one(Query::key_exact(KEY_SESSION_META))
@@ -278,7 +286,10 @@ impl SyncNode {
     }
 
     /// List advertised environments of all collaborators in a session.
-    pub async fn list_peer_envs(&self, session_id: &str) -> Result<Vec<PeerEnvironment>, SyncError> {
+    pub async fn list_peer_envs(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<PeerEnvironment>, SyncError> {
         let doc = self.open_session_doc(session_id).await?;
         let entries = doc.get_many(Query::key_prefix(PREFIX_PEERS)).await?;
         tokio::pin!(entries);
@@ -323,7 +334,8 @@ impl SyncNode {
             &project_dir,
             session_id,
         )?;
-        let diff_summary = diff_against_parent(&existing_snapshots, parent_id.as_deref(), &manifest);
+        let diff_summary =
+            diff_against_parent(&existing_snapshots, parent_id.as_deref(), &manifest);
         let diverged_from_latest = matches!(
             (&parent_id, &latest_id),
             (Some(p), Some(l)) if p != l
@@ -338,7 +350,9 @@ impl SyncNode {
         // 4. Optional preview audio clip captured by VST3
         let preview_audio_blob = match &options.preview_audio_path {
             Some(preview_path) => {
-                let hash = self.ingest_file(session_id, preview_path, &mut stats).await?;
+                let hash = self
+                    .ingest_file(session_id, preview_path, &mut stats)
+                    .await?;
                 Some(hash.to_string())
             }
             None => None,
@@ -720,7 +734,10 @@ impl SyncNode {
             }
         }
 
-        old_doc.leave().await.context("failed to leave old session")?;
+        old_doc
+            .leave()
+            .await
+            .context("failed to leave old session")?;
 
         Ok(RotateResult {
             old_session_id: old_session_id.to_string(),
@@ -730,7 +747,11 @@ impl SyncNode {
     }
 
     /// Add or update a bar/beat-locked comment on a snapshot.
-    pub async fn upsert_comment(&self, session_id: &str, comment: &Comment) -> Result<(), SyncError> {
+    pub async fn upsert_comment(
+        &self,
+        session_id: &str,
+        comment: &Comment,
+    ) -> Result<(), SyncError> {
         let doc = self.open_session_doc(session_id).await?;
         let author = self.docs.author_default().await?;
         let key = format!("comments/{}/{}", comment.snapshot_id, comment.id);
@@ -827,9 +848,11 @@ impl SyncNode {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("blob.bin");
-        let dest = cache_dir
-            .as_ref()
-            .join(format!("{}_{}", &hash_str[..8.min(hash_str.len())], safe_name));
+        let dest = cache_dir.as_ref().join(format!(
+            "{}_{}",
+            &hash_str[..8.min(hash_str.len())],
+            safe_name
+        ));
         if !dest.exists() {
             let deadline = tokio::time::Instant::now() + wait;
             self.fetch_blobs(session_id, &[hash_str.to_string()], None, deadline)
@@ -980,12 +1003,15 @@ impl SyncNode {
         allow_write: bool,
     ) -> Result<String, SyncError> {
         let (session_id, stored_ticket) = if allow_write {
-            (self.join_session(ticket_str).await?, ticket_str.trim().to_string())
+            (
+                self.join_session(ticket_str).await?,
+                ticket_str.trim().to_string(),
+            )
         } else {
             self.join_session_read_only(ticket_str).await?
         };
         let mut tickets = self.load_seeder_tickets()?;
-        if !tickets.iter().any(|t| *t == stored_ticket) {
+        if !tickets.contains(&stored_ticket) {
             tickets.push(stored_ticket);
             let path = self.data_dir.join("seeder_tickets.json");
             std::fs::write(path, serde_json::to_string_pretty(&tickets)?)?;
@@ -1202,7 +1228,8 @@ impl SyncNode {
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
         if is_zip {
-            self.ingest_zip(session_id, input_path, manifest, stats).await
+            self.ingest_zip(session_id, input_path, manifest, stats)
+                .await
         } else {
             self.ingest_flp_folder(session_id, input_path, manifest, stats)
                 .await
@@ -1352,7 +1379,10 @@ impl SyncNode {
                 .ok()
                 .and_then(|rel| sanitize_rel_key(&rel.to_string_lossy()))
                 .unwrap_or_else(|| format!("Samples/{}", basename(&resolved.to_string_lossy())));
-            if assets.get(&key).is_some_and(|existing| *existing != hash_str) {
+            if assets
+                .get(&key)
+                .is_some_and(|existing| *existing != hash_str)
+            {
                 key = format!(
                     "Samples/{}/{}",
                     &hash_str[..8],
@@ -1496,7 +1526,11 @@ pub fn read_workspace_record(dir: &Path, session_id: &str) -> Option<WorkspaceRe
     (rec.session_id == session_id.trim()).then_some(rec)
 }
 
-fn write_workspace_record(dir: &Path, session_id: &str, snapshot_id: &str) -> Result<(), SyncError> {
+fn write_workspace_record(
+    dir: &Path,
+    session_id: &str,
+    snapshot_id: &str,
+) -> Result<(), SyncError> {
     let path = workspace_record_path(dir, session_id);
     std::fs::create_dir_all(path.parent().expect("has parent"))?;
     let rec = WorkspaceRecord {
@@ -1616,7 +1650,8 @@ fn resolve_sample_path(
 /// variables (`%FLStudioUserData%\...`), which are not relative to the project folder.
 fn looks_absolute_or_variable(raw: &str) -> bool {
     let b = raw.as_bytes();
-    raw.starts_with(['/', '\\', '%']) || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+    raw.starts_with(['/', '\\', '%'])
+        || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
 }
 
 fn join_segments(root: &Path, segments: &[&str]) -> PathBuf {
@@ -1663,8 +1698,8 @@ fn sanitize_relative_join(root: &Path, rel: &str) -> PathBuf {
 /// pulled project has the same layout everywhere (the pulled `.flp` is rewritten to match).
 fn portable_file_name(name: &str) -> String {
     const RESERVED: [&str; 22] = [
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-        "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
     let mut out: String = name
         .chars()
@@ -1682,7 +1717,12 @@ fn portable_file_name(name: &str) -> String {
     if out.is_empty() {
         return "_".to_string();
     }
-    let stem = out.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let stem = out
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
     if RESERVED.contains(&stem.as_str()) {
         out.insert(0, '_');
     }
@@ -1692,7 +1732,8 @@ fn portable_file_name(name: &str) -> String {
 /// OS metadata that zip tools add and that is never part of a project: macOS `__MACOSX/`
 /// folders, `._*` AppleDouble files and `.DS_Store`; Windows `Thumbs.db` and `desktop.ini`.
 fn is_os_junk(key: &str) -> bool {
-    key.split('/').any(|seg| seg.eq_ignore_ascii_case("__MACOSX"))
+    key.split('/')
+        .any(|seg| seg.eq_ignore_ascii_case("__MACOSX"))
         || key.rsplit('/').next().is_some_and(|name| {
             name.starts_with("._")
                 || name.eq_ignore_ascii_case(".DS_Store")
@@ -1702,8 +1743,7 @@ fn is_os_junk(key: &str) -> bool {
 }
 
 fn parse_hash(hex: &str) -> Result<Hash, SyncError> {
-    Hash::from_str(hex.trim())
-        .map_err(|e| SyncError::InvalidHash(hex.to_string(), e.to_string()))
+    Hash::from_str(hex.trim()).map_err(|e| SyncError::InvalidHash(hex.to_string(), e.to_string()))
 }
 
 fn unix_now() -> u64 {
@@ -1719,8 +1759,14 @@ mod tests {
 
     #[test]
     fn sanitizes_zip_paths() {
-        assert_eq!(sanitize_rel_key("Samples/Kick.wav").as_deref(), Some("Samples/Kick.wav"));
-        assert_eq!(sanitize_rel_key("..\\..\\evil.wav").as_deref(), Some("evil.wav"));
+        assert_eq!(
+            sanitize_rel_key("Samples/Kick.wav").as_deref(),
+            Some("Samples/Kick.wav")
+        );
+        assert_eq!(
+            sanitize_rel_key("..\\..\\evil.wav").as_deref(),
+            Some("evil.wav")
+        );
         assert_eq!(sanitize_rel_key("C:\\x\\y.wav").as_deref(), Some("x/y.wav"));
         assert_eq!(sanitize_rel_key("./"), None);
         // A colon inside a (macOS) file name is kept; only drive letters are dropped.
@@ -1765,8 +1811,14 @@ mod tests {
         let snare = dir.join("Samples").join("snare.wav");
 
         // Relative, written on Windows or on macOS.
-        assert_eq!(resolve_sample_path("Drums\\kick.wav", &dir, None), Some(kick.clone()));
-        assert_eq!(resolve_sample_path("Drums/kick.wav", &dir, None), Some(kick.clone()));
+        assert_eq!(
+            resolve_sample_path("Drums\\kick.wav", &dir, None),
+            Some(kick.clone())
+        );
+        assert_eq!(
+            resolve_sample_path("Drums/kick.wav", &dir, None),
+            Some(kick.clone())
+        );
         // Absolute path from the other OS: falls back to Samples/<name>.
         assert_eq!(
             resolve_sample_path("C:\\Users\\alex\\Loops\\snare.wav", &dir, None),
@@ -1778,7 +1830,10 @@ mod tests {
         );
         // A real absolute path on this machine.
         let abs = kick.to_string_lossy().to_string();
-        assert_eq!(resolve_sample_path(&abs, Path::new("elsewhere"), None), Some(kick));
+        assert_eq!(
+            resolve_sample_path(&abs, Path::new("elsewhere"), None),
+            Some(kick)
+        );
         // Nothing to find.
         assert_eq!(resolve_sample_path("Drums/missing.wav", &dir, None), None);
         let _ = std::fs::remove_dir_all(&dir);

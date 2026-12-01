@@ -1,6 +1,6 @@
 # FLint — Context Handover
 
-*Written 2026-12-01 at `main` = `54228aa`. Read this first, then [`FLint_Dev_Checklist.md`](FLint_Dev_Checklist.md) (what's done / left) and [`ARCHITECTURE.md`](ARCHITECTURE.md) (design, API contract in §5.4).*
+*Written 2026-12-01 at `main` = `54228aa`; updated the same day for the first beta release (branch `release-prep`, version `0.3.0-beta.1`). Read this first, then [`FLint_Dev_Checklist.md`](FLint_Dev_Checklist.md) (what's done / left) and [`ARCHITECTURE.md`](ARCHITECTURE.md) (design, API contract in §5.4).*
 
 ## 1. What FLint is
 
@@ -21,7 +21,9 @@ Platforms: **Windows and macOS (Apple Silicon + Intel) are both V1.0 targets**, 
 | M4 plugin MVP | Done in code, builds in CI; **never run inside FL Studio** (4.5) |
 | M5 audio previews | Done in code, builds in CI; **never run inside FL Studio** (5.3) |
 | M6/M7 comments, stem crate | V1.1, not started |
-| M8/M9 real-world testing, installers, releases | Not started (plan in checklist 9.x) |
+| M8/M9 real-world testing, installers, releases | Release pipeline written for `v0.3.0-beta.1` (installers, release workflow, notices, docs); not yet run. Real-world testing not started |
+
+**Release plan in progress:** everything is developed on the work laptop and verified by CI; the owner installs the published beta at home and tests every feature there. Steps: push `release-prep` → CI green → push branch `release/v0.3.0-beta.1` for a **dry run** of `release.yml` (builds every download as workflow artifacts, publishes nothing) → merge to `main` → push tag `v0.3.0-beta.1` (publishes a public GitHub pre-release; confirm with the owner first) → owner installs and tests; fixes ship as `v0.3.0-beta.2`, ... (bump `VERSION` **and** `daemon/Cargo.toml`).
 
 CI (`.github/workflows/ci.yml`, runs on every branch push): daemon tests on `windows-latest`, `macos-latest`, `macos-15-intel`; plugin build on Windows and macOS with `auval` on the AU. Last run on `main`: all green.
 
@@ -30,7 +32,15 @@ CI (`.github/workflows/ci.yml`, runs on every branch push): daemon tests on `win
 ## 3. Repository map
 
 ```
+VERSION                   the one version number (CMake reads it; daemon/Cargo.toml must match)
+README.md, CONTRIBUTING.md
 ARCHITECTURE.md           design; §3 Platforms table; §5.4 = API contract (source of truth for C++)
+.github/workflows/release.yml   v* tag -> GitHub Release; release/** branch -> dry run
+.github/release-notes.md  release notes template (__VERSION__, __REPO__, __SHA__)
+installer/windows/FLint.iss     Inno Setup per-user installer
+installer/macos/*.command       macOS install / uninstall scripts (shipped in the zip)
+installer/linux/README-seeder.md
+scripts/third_party_notices.py  generates THIRD_PARTY_NOTICES.txt for each release
 FLint_Dev_Checklist.md    phases, status, release plan, change log
 LICENSE.md                plugin AGPL-3.0-or-later, daemon MIT (why: JUCE's AGPL option)
 .github/workflows/ci.yml  Windows + macOS CI
@@ -39,7 +49,9 @@ daemon/crates/
   flint-flp      .flp parser, musical diff, sample-path rewrite
   flint-vst-scan installed-plugin scanner (per-OS folder lists are testable functions)
   flint-sync     Iroh node: sessions, push/pull, prefetch, prune, rotate, preview_push, transfers
-  flint-daemon   CLI + `serve` (server.rs), lifecycle.rs (lock/logs/autostart), store.rs
+  flint-daemon   CLI + `serve` (server.rs; run_serve in lib.rs), bin/flintd.rs (same server,
+                 no console window on Windows: used at login and by the plugin),
+                 lifecycle.rs (lock/logs/autostart), store.rs
                  (bindings.json, settings.json), watcher.rs (.flp save detection)
   flint-daemon/tests/server_api.rs  end-to-end HTTP/WS tests (two daemons, offline)
 plugin/Source/
@@ -80,7 +92,7 @@ cd daemon
 cargo test --workspace --config 'profile.dev.package."*".opt-level=2'   # GNU linker needs opt-level=2 deps
 ```
 
-Run the daemon: `flint-daemon --data-dir <tmp> serve --local-only --port 0` (data dir with `daemon.json`, `daemon.lock`, `bindings.json`, `settings.json`, `logs/`). `clippy` and `rustfmt` aren't installed for this toolchain.
+Run the daemon: `flint-daemon --data-dir <tmp> serve --local-only --port 0` (data dir with `daemon.json`, `daemon.lock`, `bindings.json`, `settings.json`, `logs/`). `rustfmt` and `clippy` are installed; run clippy with plain `cargo` (a `--config` flag appended after `--` would go to clippy): `cargo clippy --config 'profile.dev.package."*".opt-level=2' --workspace --all-targets -- -D warnings`. Third-party notices: `python scripts/third_party_notices.py --daemon daemon --out <file>`.
 
 ## 6. Gotchas
 
@@ -93,9 +105,9 @@ Run the daemon: `flint-daemon --data-dir <tmp> serve --local-only --port 0` (dat
 
 ## 7. Next steps (in order)
 
-1. **FL Studio verification** on the personal computer: checklist 4.5 and 5.3, plus the binding check in §2 above.
+0. **Ship the beta** (see the release plan in §2): CI on `release-prep`, dry run on `release/v0.3.0-beta.1`, fix whatever the first run of `release.yml` / `FLint.iss` / the macOS scripts breaks, merge, and — with the owner's go-ahead — push the tag.
+1. **FL Studio verification** on the personal computer, from the installed beta: checklist 4.5 and 5.3, plus the binding check in §2 above. Also check the installers themselves (per-user install, start at login without a console window, uninstall keeps data) and the Settings "This Computer" card.
 2. **Real-project checks** (1.4): a fixture corpus of 5–10 real projects (two saved on a Mac), the "save twice, diff" noise check, fuzzing the parser.
 3. **Two-machine test** (2.5) on different networks, including presence and a Windows ↔ Mac session.
-4. Small plugin items: show `sync_progress`; Settings tab using `GET/PUT /settings` (start at login, auto-prune keep count, log folder).
-5. Open daemon items: fill `fl_version` (1.3), how FL for Mac names AU plugins in a `.flp` (1.3), multi-parent "manual merge" push (4.4), seeder as a background service (2.3).
-6. Release prep: version numbering, release workflow, installers, `README.md`, `CONTRIBUTING.md`, `THIRD_PARTY_NOTICES`, archive `sidecar/` (9.x, 0.2).
+4. Open daemon items: fill `fl_version` (1.3), how FL for Mac names AU plugins in a `.flp` (1.3), multi-parent "manual merge" push (4.4), seeder as a background service on Windows/macOS (2.3).
+5. Later release work: code signing + notarization and a macOS `.pkg` (9.2), update check (9.2), nightly internet test (9.1), troubleshooting docs, archive `sidecar/` (0.2).

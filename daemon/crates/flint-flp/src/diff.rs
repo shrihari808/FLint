@@ -124,9 +124,7 @@ pub fn diff_manifests(old: &ProjectManifest, new: &ProjectManifest) -> MusicalDi
     }
 
     // 3. FL Studio version
-    if !old.fl_version.is_empty()
-        && !new.fl_version.is_empty()
-        && old.fl_version != new.fl_version
+    if !old.fl_version.is_empty() && !new.fl_version.is_empty() && old.fl_version != new.fl_version
     {
         diff.fl_version_changed = Some((old.fl_version.clone(), new.fl_version.clone()));
         diff.summary_lines.push(format!(
@@ -162,7 +160,10 @@ fn diff_channels(old: &[ChannelInfo], new: &[ChannelInfo], diff: &mut MusicalDif
                 "{}\u{1f}{}\u{1f}{}",
                 c.name,
                 c.effective_plugin_name().unwrap_or(""),
-                c.sample_path.as_deref().map(short_filename).unwrap_or_default()
+                c.sample_path
+                    .as_deref()
+                    .map(short_filename)
+                    .unwrap_or_default()
             )
         },
         |c| c.name.clone(),
@@ -176,10 +177,16 @@ fn diff_channels(old: &[ChannelInfo], new: &[ChannelInfo], diff: &mut MusicalDif
                 let label = format_channel_label(ch);
                 diff.added_channels.push(label.clone());
                 if let Some(plugin) = ch.effective_plugin_name() {
-                    diff.added_plugins
-                        .push(format!("{plugin} (Ch {}: '{}')", ch.index + 1, ch.name));
-                    diff.summary_lines
-                        .push(format!("Added {plugin} on Ch {} ('{}')", ch.index + 1, ch.name));
+                    diff.added_plugins.push(format!(
+                        "{plugin} (Ch {}: '{}')",
+                        ch.index + 1,
+                        ch.name
+                    ));
+                    diff.summary_lines.push(format!(
+                        "Added {plugin} on Ch {} ('{}')",
+                        ch.index + 1,
+                        ch.name
+                    ));
                 } else {
                     diff.summary_lines.push(format!("Added channel {label}"));
                 }
@@ -188,8 +195,11 @@ fn diff_channels(old: &[ChannelInfo], new: &[ChannelInfo], diff: &mut MusicalDif
                 let label = format_channel_label(ch);
                 diff.removed_channels.push(label.clone());
                 if let Some(plugin) = ch.effective_plugin_name() {
-                    diff.removed_plugins
-                        .push(format!("{plugin} (Ch {}: '{}')", ch.index + 1, ch.name));
+                    diff.removed_plugins.push(format!(
+                        "{plugin} (Ch {}: '{}')",
+                        ch.index + 1,
+                        ch.name
+                    ));
                 }
                 diff.summary_lines.push(format!("Removed channel {label}"));
             }
@@ -243,7 +253,9 @@ fn diff_channels(old: &[ChannelInfo], new: &[ChannelInfo], diff: &mut MusicalDif
                         ));
                     }
                     // Same plugin, different saved state => knobs/preset changed.
-                    if let (Some(a), Some(b)) = (&old_ch.plugin_state_hash, &new_ch.plugin_state_hash) {
+                    if let (Some(a), Some(b)) =
+                        (&old_ch.plugin_state_hash, &new_ch.plugin_state_hash)
+                    {
                         if a != b {
                             let plugin = new_plug.unwrap_or("plugin");
                             let entry = format!("{plugin} (Ch {}: '{}')", idx + 1, new_ch.name);
@@ -273,11 +285,7 @@ fn diff_mixer(old: &[MixerInsertInfo], new: &[MixerInsertInfo], diff: &mut Music
     let old_map: BTreeMap<u16, &MixerInsertInfo> = old.iter().map(|m| (m.index, m)).collect();
     let new_map: BTreeMap<u16, &MixerInsertInfo> = new.iter().map(|m| (m.index, m)).collect();
 
-    let all_indices: BTreeSet<u16> = old_map
-        .keys()
-        .chain(new_map.keys())
-        .copied()
-        .collect();
+    let all_indices: BTreeSet<u16> = old_map.keys().chain(new_map.keys()).copied().collect();
 
     for idx in all_indices {
         let old_ins = old_map.get(&idx).copied();
@@ -377,8 +385,8 @@ fn diff_patterns(old: &[PatternInfo], new: &[PatternInfo], diff: &mut MusicalDif
                     .push(format!("Removed pattern '{}'", old_pat.name));
             }
             (Some(old_pat), Some(pat)) => {
-                let notes_changed = old_pat.notes_hash != pat.notes_hash
-                    || old_pat.note_count != pat.note_count;
+                let notes_changed =
+                    old_pat.notes_hash != pat.notes_hash || old_pat.note_count != pat.note_count;
                 let name_changed = old_pat.name != pat.name;
 
                 if notes_changed {
@@ -439,10 +447,8 @@ fn diff_arrangements(old: &[ArrangementInfo], new: &[ArrangementInfo], diff: &mu
                         .push(format!("Arrangement '{}': {detail}", n.name));
                 }
                 if o.name != n.name {
-                    diff.summary_lines.push(format!(
-                        "Renamed arrangement '{}' → '{}'",
-                        o.name, n.name
-                    ));
+                    diff.summary_lines
+                        .push(format!("Renamed arrangement '{}' → '{}'", o.name, n.name));
                 }
             }
             (None, None) => {}
@@ -565,8 +571,14 @@ mod tests {
 
         let diff = diff_manifests(&old, &new);
         assert_eq!(diff.bpm_changed, Some((124.0, 128.0)));
-        assert!(diff.summary_lines.iter().any(|l| l.contains("BPM: 124 → 128")));
-        assert!(diff.summary_lines.iter().any(|l| l.contains("Added Serum 2")));
+        assert!(diff
+            .summary_lines
+            .iter()
+            .any(|l| l.contains("BPM: 124 → 128")));
+        assert!(diff
+            .summary_lines
+            .iter()
+            .any(|l| l.contains("Added Serum 2")));
         assert!(diff
             .summary_lines
             .iter()
@@ -592,7 +604,10 @@ mod tests {
             ..Default::default()
         };
         let diff = diff_manifests(&mac, &win);
-        assert!(diff.is_empty(), "expected no sample diff across OS paths: {diff:?}");
+        assert!(
+            diff.is_empty(),
+            "expected no sample diff across OS paths: {diff:?}"
+        );
     }
 
     fn ch(index: u16, name: &str, plugin: Option<&str>, state: Option<&str>) -> ChannelInfo {
@@ -627,8 +642,14 @@ mod tests {
         let d = diff_manifests(&old, &new);
         assert_eq!(d.added_channels, vec!["Ch 1 ('Clap')".to_string()], "{d:?}");
         assert!(d.removed_channels.is_empty(), "{d:?}");
-        assert!(!d.summary_lines.iter().any(|l| l.contains("Renamed")), "{d:?}");
-        assert!(d.summary_lines.iter().any(|l| l.contains("reordered")), "{d:?}");
+        assert!(
+            !d.summary_lines.iter().any(|l| l.contains("Renamed")),
+            "{d:?}"
+        );
+        assert!(
+            d.summary_lines.iter().any(|l| l.contains("reordered")),
+            "{d:?}"
+        );
     }
 
     #[test]
@@ -654,8 +675,18 @@ mod tests {
             ..Default::default()
         };
         let d = diff_manifests(&old, &new);
-        assert!(d.summary_lines.iter().any(|l| l == "Ch 1 ('Lead'): Sytrus settings changed"), "{d:?}");
-        assert!(d.summary_lines.iter().any(|l| l == "Mixer Vox: Fruity Limiter settings changed"), "{d:?}");
+        assert!(
+            d.summary_lines
+                .iter()
+                .any(|l| l == "Ch 1 ('Lead'): Sytrus settings changed"),
+            "{d:?}"
+        );
+        assert!(
+            d.summary_lines
+                .iter()
+                .any(|l| l == "Mixer Vox: Fruity Limiter settings changed"),
+            "{d:?}"
+        );
         assert_eq!(d.changed_plugin_settings.len(), 2);
     }
 
@@ -676,7 +707,12 @@ mod tests {
             ..Default::default()
         };
         let d = diff_manifests(&old, &new);
-        assert!(d.summary_lines.iter().any(|l| l == "Arrangement 'Main': clips added"), "{d:?}");
+        assert!(
+            d.summary_lines
+                .iter()
+                .any(|l| l == "Arrangement 'Main': clips added"),
+            "{d:?}"
+        );
 
         let legacy = ProjectManifest::default();
         assert!(diff_manifests(&legacy, &new).is_empty());

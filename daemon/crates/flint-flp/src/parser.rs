@@ -102,7 +102,11 @@ impl PendingSlot {
     }
 
     fn resolved_name(&self) -> Option<String> {
-        if let Some(wrapped) = self.wrapped_plugin_name.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(wrapped) = self
+            .wrapped_plugin_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
             return Some(wrapped.to_string());
         }
         if let Some(plugin) = self.plugin_name.as_deref().filter(|s| !s.is_empty()) {
@@ -243,11 +247,12 @@ pub fn parse_flp_bytes(bytes: &[u8]) -> Result<ProjectManifest, FlpError> {
                         if let ParseContext::MixerInsert(ins_idx) = ctx {
                             if pending_slot.is_present() {
                                 if let Some(name) = pending_slot.resolved_name() {
-                                    let insert = mixer_inserts
-                                        .entry(ins_idx)
-                                        .or_insert_with(|| MixerInsertBuilder {
-                                            index: ins_idx,
-                                            ..Default::default()
+                                    let insert =
+                                        mixer_inserts.entry(ins_idx).or_insert_with(|| {
+                                            MixerInsertBuilder {
+                                                index: ins_idx,
+                                                ..Default::default()
+                                            }
                                         });
                                     insert.fx_plugins.push(name);
                                     insert
@@ -260,10 +265,12 @@ pub fn parse_flp_bytes(bytes: &[u8]) -> Result<ProjectManifest, FlpError> {
                     }
                     WORD_NEW_ARRANGEMENT => {
                         current_arrangement = val;
-                        arrangements.entry(val).or_insert_with(|| ArrangementBuilder {
-                            index: val,
-                            ..Default::default()
-                        });
+                        arrangements
+                            .entry(val)
+                            .or_insert_with(|| ArrangementBuilder {
+                                index: val,
+                                ..Default::default()
+                            });
                     }
                     _ => {}
                 }
@@ -440,10 +447,12 @@ pub fn parse_flp_bytes(bytes: &[u8]) -> Result<ProjectManifest, FlpError> {
                         next_mixer_insert = next_mixer_insert.saturating_add(1);
                         ctx = ParseContext::MixerInsert(ins_idx);
                         pending_slot = PendingSlot::default();
-                        mixer_inserts.entry(ins_idx).or_insert_with(|| MixerInsertBuilder {
-                            index: ins_idx,
-                            ..Default::default()
-                        });
+                        mixer_inserts
+                            .entry(ins_idx)
+                            .or_insert_with(|| MixerInsertBuilder {
+                                index: ins_idx,
+                                ..Default::default()
+                            });
                     }
                     TEXT_INSERT_NAME => {
                         if let ParseContext::MixerInsert(ins_idx) = ctx {
@@ -691,7 +700,7 @@ fn extract_embedded_audio_paths(data: &[u8]) -> Vec<String> {
     // UTF-16LE runs (try both byte alignments)
     for offset in 0..2 {
         let mut cur = String::new();
-        for pair in data.get(offset..).unwrap_or(&[]).chunks_exact(2) {
+        for pair in data.get(offset..).unwrap_or(&[]).as_chunks::<2>().0 {
             let u = u16::from_le_bytes([pair[0], pair[1]]);
             match char::from_u32(u32::from(u)) {
                 Some(c) if u >= 0x20 && !c.is_control() => cur.push(c),
@@ -732,10 +741,8 @@ fn path_candidate(run: &str) -> Option<String> {
         i
     } else if let Some(i) = candidate.find("\\\\") {
         i
-    } else if let Some(i) = candidate.find('/') {
-        i
     } else {
-        return None;
+        candidate.find('/')?
     };
     let path = candidate.get(start..)?.trim();
     if path.len() < 5 || !(path.contains('\\') || path.contains('/')) {
@@ -780,9 +787,9 @@ fn decode_flp_string(bytes: &[u8], is_unicode: bool) -> String {
     if bytes.is_empty() {
         return String::new();
     }
-    if is_unicode && bytes.len() % 2 == 0 {
+    if is_unicode && bytes.len().is_multiple_of(2) {
         let mut units = Vec::with_capacity(bytes.len() / 2);
-        for pair in bytes.chunks_exact(2) {
+        for pair in bytes.as_chunks::<2>().0 {
             let u = u16::from_le_bytes([pair[0], pair[1]]);
             if u == 0 {
                 break;
@@ -861,7 +868,11 @@ fn parse_fruity_wrapper_name(data: &[u8]) -> Option<String> {
 
 fn decode_wrapper_text(bytes: &[u8]) -> String {
     // Handle both UTF-8/ASCII and occasional UTF-16LE payloads cleanly.
-    if bytes.len() >= 4 && bytes.len() % 2 == 0 && bytes[1] == 0 && bytes[0].is_ascii_graphic() {
+    if bytes.len() >= 4
+        && bytes.len().is_multiple_of(2)
+        && bytes[1] == 0
+        && bytes[0].is_ascii_graphic()
+    {
         return decode_flp_string(bytes, true);
     }
     decode_ascii(bytes)
@@ -977,7 +988,10 @@ mod tests {
 
         assert_eq!(manifest.channels.len(), 2);
         assert_eq!(manifest.channels[0].name, "Lead Synth");
-        assert_eq!(manifest.channels[0].effective_plugin_name(), Some("Serum 2"));
+        assert_eq!(
+            manifest.channels[0].effective_plugin_name(),
+            Some("Serum 2")
+        );
         assert_eq!(
             manifest.channels[1].sample_path.as_deref(),
             Some("Samples\\Kick.wav")
@@ -1075,9 +1089,13 @@ mod tests {
         state.extend_from_slice(b"not a path.wav");
 
         let paths = extract_embedded_audio_paths(&state);
-        assert!(paths.contains(&r"C:\Users\me\Loops\break.wav".to_string()), "{paths:?}");
         assert!(
-            paths.contains(&r"%FLStudioFactoryData%\Data\Patches\Packs\Drums\snare.WAV".to_string()),
+            paths.contains(&r"C:\Users\me\Loops\break.wav".to_string()),
+            "{paths:?}"
+        );
+        assert!(
+            paths
+                .contains(&r"%FLStudioFactoryData%\Data\Patches\Packs\Drums\snare.WAV".to_string()),
             "{paths:?}"
         );
         assert!(!paths.iter().any(|p| p.contains("not a path")), "{paths:?}");

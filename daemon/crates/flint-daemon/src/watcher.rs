@@ -125,7 +125,10 @@ fn canonical_dir(file: &Path) -> Option<PathBuf> {
 /// case-insensitive file systems of Windows and macOS. `None` if the folder doesn't exist.
 fn normalize(file: &Path) -> Option<String> {
     let name = file.file_name()?;
-    let full = canonical_dir(file)?.join(name).to_string_lossy().to_string();
+    let full = canonical_dir(file)?
+        .join(name)
+        .to_string_lossy()
+        .to_string();
     Some(if cfg!(any(windows, target_os = "macos")) {
         full.to_lowercase()
     } else {

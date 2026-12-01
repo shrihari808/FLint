@@ -13,13 +13,37 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  lint:
+    name: Lint (rustfmt, clippy, version)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: daemon
+      - name: VERSION and daemon/Cargo.toml agree
+        run: |
+          V="$(tr -d '\r\n' < VERSION)"
+          CARGO_V="$(grep -m1 -E '^version = "' daemon/Cargo.toml | sed -E 's/^version = "(.*)"/\1/')"
+          [ "$V" = "$CARGO_V" ] || { echo "::error::daemon/Cargo.toml version ($CARGO_V) != VERSION ($V)"; exit 1; }
+      - name: rustfmt
+        working-directory: daemon
+        run: cargo fmt --all --check
+      - name: clippy
+        working-directory: daemon
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
   daemon:
     name: Daemon (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        # macos-latest is Apple Silicon; macos-15-intel is GitHub's Intel macOS runner.
-        os: [windows-latest, macos-latest, macos-15-intel]
+        # macos-latest is Apple Silicon; macos-15-intel is GitHub's Intel macOS runner;
+        # ubuntu-latest because seeders run on Linux servers.
+        os: [windows-latest, macos-latest, macos-15-intel, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     defaults:
       run:

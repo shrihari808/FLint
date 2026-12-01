@@ -64,7 +64,10 @@ fn running_hint(data_dir: &Path) -> String {
 pub fn log_dir(data_dir: &Path, custom_data_dir: bool) -> PathBuf {
     if !custom_data_dir && cfg!(target_os = "macos") {
         if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join("Library").join("Logs").join("FLint");
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Logs")
+                .join("FLint");
         }
     }
     data_dir.join("logs")
@@ -97,6 +100,8 @@ pub struct Autostart {
 }
 
 pub const WINDOWS_RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+/// Name of the windowless daemon executable (no console window on Windows).
+pub const BACKGROUND_EXE: &str = "flintd";
 pub const AUTOSTART_NAME: &str = "FLint";
 pub const LAUNCH_AGENT_LABEL: &str = "dev.flint.daemon";
 
@@ -105,7 +110,7 @@ impl Autostart {
     /// `None` when the OS or environment isn't supported.
     pub fn for_current_user() -> Option<Self> {
         let exe = std::env::current_exe().ok()?;
-        let command = vec![exe.to_string_lossy().to_string(), "serve".to_string()];
+        let command = login_command(&exe);
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let target = if cfg!(windows) {
             AutostartTarget::WindowsRun {
@@ -133,8 +138,9 @@ impl Autostart {
 
     pub fn is_enabled(&self) -> bool {
         match &self.target {
+            // The installer writes the same command, possibly quoted differently.
             AutostartTarget::WindowsRun { key, value } => windows_run::get(key, value)
-                .is_some_and(|v| v == windows_command_line(&self.command)),
+                .is_some_and(|v| same_command_line(&v, &windows_command_line(&self.command))),
             AutostartTarget::LaunchAgent { plist, .. } => plist.is_file(),
             AutostartTarget::XdgDesktop { file } => file.is_file(),
         }
@@ -159,14 +165,35 @@ impl Autostart {
     pub fn disable(&self) -> io::Result<()> {
         match &self.target {
             AutostartTarget::WindowsRun { key, value } => windows_run::delete(key, value),
-            AutostartTarget::LaunchAgent { plist, .. } | AutostartTarget::XdgDesktop { file: plist } => {
-                match std::fs::remove_file(plist) {
-                    Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
-                    _ => Ok(()),
-                }
-            }
+            AutostartTarget::LaunchAgent { plist, .. }
+            | AutostartTarget::XdgDesktop { file: plist } => match std::fs::remove_file(plist) {
+                Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+                _ => Ok(()),
+            },
         }
     }
+}
+
+/// What to run at login: `flintd` (no console window on Windows) when it sits next to `exe`
+/// or `exe` is `flintd`, else `exe serve`.
+pub fn login_command(exe: &Path) -> Vec<String> {
+    let is_background = exe
+        .file_stem()
+        .is_some_and(|s| s.eq_ignore_ascii_case(BACKGROUND_EXE));
+    if is_background {
+        return vec![exe.to_string_lossy().to_string()];
+    }
+    let sibling = exe.with_file_name(format!("{BACKGROUND_EXE}{}", std::env::consts::EXE_SUFFIX));
+    if sibling.is_file() {
+        return vec![sibling.to_string_lossy().to_string()];
+    }
+    vec![exe.to_string_lossy().to_string(), "serve".to_string()]
+}
+
+/// Compare two Windows command lines ignoring quotes, case and surrounding spaces.
+fn same_command_line(a: &str, b: &str) -> bool {
+    let norm = |s: &str| s.replace('"', "").trim().to_lowercase();
+    norm(a) == norm(b)
 }
 
 fn write_file(path: &Path, contents: &str) -> io::Result<()> {
@@ -314,7 +341,10 @@ mod tests {
 
     #[test]
     fn launch_agent_runs_serve_at_login_without_a_restart_loop() {
-        let cmd = vec!["/Applications/FLint/flint-daemon".to_string(), "serve".to_string()];
+        let cmd = vec![
+            "/Applications/FLint/flint-daemon".to_string(),
+            "serve".to_string(),
+        ];
         let plist = launch_agent_plist(LAUNCH_AGENT_LABEL, &cmd);
         assert!(plist.contains("<string>dev.flint.daemon</string>"));
         assert!(plist.contains("<string>/Applications/FLint/flint-daemon</string>"));
@@ -327,13 +357,40 @@ mod tests {
 
     #[test]
     fn command_lines_are_quoted_for_paths_with_spaces() {
-        let cmd = vec![r"C:\Users\Alex Smith\FLint\flint-daemon.exe".to_string(), "serve".to_string()];
+        let cmd = vec![
+            r"C:\Users\Alex Smith\FLint\flint-daemon.exe".to_string(),
+            "serve".to_string(),
+        ];
         assert_eq!(
             windows_command_line(&cmd),
             r#""C:\Users\Alex Smith\FLint\flint-daemon.exe" serve"#
         );
-        let desktop = xdg_desktop_entry(&["/opt/my apps/flint-daemon".to_string(), "serve".to_string()]);
-        assert!(desktop.contains("Exec=\"/opt/my apps/flint-daemon\" serve\n"), "{desktop}");
+        let desktop =
+            xdg_desktop_entry(&["/opt/my apps/flint-daemon".to_string(), "serve".to_string()]);
+        assert!(
+            desktop.contains("Exec=\"/opt/my apps/flint-daemon\" serve\n"),
+            "{desktop}"
+        );
+    }
+
+    #[test]
+    fn login_runs_the_windowless_daemon_when_installed() {
+        let dir = temp("login");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cli = dir.join(format!("flint-daemon{}", std::env::consts::EXE_SUFFIX));
+        let bg = dir.join(format!("flintd{}", std::env::consts::EXE_SUFFIX));
+        assert_eq!(
+            login_command(&cli),
+            vec![cli.to_string_lossy().to_string(), "serve".into()]
+        );
+        std::fs::write(&bg, b"").unwrap();
+        assert_eq!(login_command(&cli), vec![bg.to_string_lossy().to_string()]);
+        assert_eq!(login_command(&bg), vec![bg.to_string_lossy().to_string()]);
+        assert!(same_command_line(
+            r#""C:\Users\Ann\AppData\Local\Programs\FLint\flintd.exe""#,
+            r"c:\users\ann\appdata\local\programs\flint\flintd.exe"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -372,7 +429,10 @@ mod tests {
                 key: key.clone(),
                 value: AUTOSTART_NAME.into(),
             },
-            command: vec![r"C:\Program Files\FLint\flint-daemon.exe".into(), "serve".into()],
+            command: vec![
+                r"C:\Program Files\FLint\flint-daemon.exe".into(),
+                "serve".into(),
+            ],
         };
         assert!(!a.is_enabled());
         a.enable().unwrap();

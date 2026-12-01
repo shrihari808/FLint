@@ -5,11 +5,9 @@ use clap::{Parser, Subcommand};
 use flint_core::PeerEnvironment;
 use flint_daemon::lifecycle::{self, Autostart, InstanceLock};
 use flint_daemon::profile::{load_profile, resolve_author, save_profile};
-use flint_daemon::server::{self, ServerConfig};
 use flint_daemon::{local_peer_env, resolve_data_dir};
 use flint_sync::{
-    NetworkMode, NodeOptions, ParentSource, PrefetchScope, PullOptions, PushOptions, ShareOptions,
-    SyncNode,
+    NodeOptions, ParentSource, PrefetchScope, PullOptions, PushOptions, ShareOptions, SyncNode,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -361,7 +359,9 @@ async fn run_session_action(node: &SyncNode, data_dir: &Path, action: SessionAct
                 println!("Invite Ticket (gives WRITE access — share only with collaborators):");
                 println!("{}", created.invite_ticket);
                 println!();
-                println!("Keep the session ID private too: anyone who has it can read the session.");
+                println!(
+                    "Keep the session ID private too: anyone who has it can read the session."
+                );
             }
             Ok(())
         }
@@ -455,7 +455,9 @@ async fn run_session_action(node: &SyncNode, data_dir: &Path, action: SessionAct
                 let parent_line = match (pushed.parent_source, pushed.snapshot.parent_ids.first()) {
                     (ParentSource::None, _) | (_, None) => "none (first version)".to_string(),
                     (ParentSource::Explicit, Some(p)) => format!("{p} (from --parent)"),
-                    (ParentSource::Workspace, Some(p)) => format!("{p} (this folder's .flint record)"),
+                    (ParentSource::Workspace, Some(p)) => {
+                        format!("{p} (this folder's .flint record)")
+                    }
                     (ParentSource::Latest, Some(p)) => {
                         format!("{p} (assumed newest — no .flint record in this folder)")
                     }
@@ -516,7 +518,10 @@ async fn run_session_action(node: &SyncNode, data_dir: &Path, action: SessionAct
                 println!("{}", serde_json::to_string_pretty(&pulled)?);
             } else {
                 println!("Pulled snapshot: {}", pulled.snapshot.id);
-                println!("Author / Note:   {} — {}", pulled.snapshot.author, pulled.snapshot.note);
+                println!(
+                    "Author / Note:   {} — {}",
+                    pulled.snapshot.author, pulled.snapshot.note
+                );
                 println!("FLP Path:        {}", pulled.flp_path.display());
                 println!(
                     "Files written:   {} ({} downloaded from peers)",
@@ -565,7 +570,11 @@ async fn run_session_action(node: &SyncNode, data_dir: &Path, action: SessionAct
                         s.id,
                         parent,
                         s.author,
-                        if s.note.is_empty() { "(no note)" } else { &s.note },
+                        if s.note.is_empty() {
+                            "(no note)"
+                        } else {
+                            &s.note
+                        },
                         s.manifest.bpm
                     );
                     for line in &s.diff_summary {
@@ -646,11 +655,15 @@ async fn run_session_action(node: &SyncNode, data_dir: &Path, action: SessionAct
             let author = resolve_author(data_dir, author);
             let rotated = node.rotate_session(&session_id, &author).await?;
             let env = build_local_peer_env(node, &author);
-            node.publish_peer_env(&rotated.created.session_id, &env).await?;
+            node.publish_peer_env(&rotated.created.session_id, &env)
+                .await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&rotated)?);
             } else {
-                println!("Old session:     {} (no longer synced here)", rotated.old_session_id);
+                println!(
+                    "Old session:     {} (no longer synced here)",
+                    rotated.old_session_id
+                );
                 println!("New session ID:  {}", rotated.created.session_id);
                 println!("Entries copied:  {}", rotated.copied_entries);
                 println!("New invite ticket — send it ONLY to people who should keep access:");
@@ -683,7 +696,11 @@ async fn cmd_seeder(
         let sid = node.add_seeder_ticket(ticket, allow_write).await?;
         println!(
             "Pinned new session: {sid} ({})",
-            if allow_write { "write access kept" } else { "read-only" }
+            if allow_write {
+                "write access kept"
+            } else {
+                "read-only"
+            }
         );
     }
 
@@ -744,64 +761,15 @@ async fn cmd_serve(
     local_only: bool,
     no_plugin_scan: bool,
 ) -> Result<()> {
-    let _log_guard = init_logging(&log_dir)?;
-
-    let mut config = ServerConfig::new(&data_dir);
-    config.log_dir = log_dir.clone();
-    config.port = port;
-    config.scan_plugins = !no_plugin_scan;
-    if local_only {
-        config.network = NetworkMode::LocalOnly;
-    }
-    let server = server::start(config).await?;
-    println!("flint-daemon {} serving on http://{}", env!("CARGO_PKG_VERSION"), server.addr);
-    println!("Node ID:   {}", server.node().node_id());
-    println!(
-        "Discovery: {} (port + token for clients)",
-        data_dir.join(flint_core::api::DAEMON_INFO_FILE).display()
-    );
-    println!("Logs:      {}", log_dir.display());
-    println!("Stop with Ctrl+C or POST /shutdown.");
-
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => server.request_shutdown(),
-        // Woken by POST /shutdown as well: wait() below returns right away then.
-        _ = server.stopped() => {}
-    }
-    println!("Shutting down...");
-    server.wait().await
-}
-
-/// Log to the terminal and to a daily log file in `log_dir` (the last
-/// [`lifecycle::LOG_FILES_KEPT`] are kept). FLint's own messages at INFO, dependencies at WARN.
-fn init_logging(log_dir: &Path) -> Result<tracing_appender::non_blocking::WorkerGuard> {
-    use tracing_subscriber::filter::Targets;
-    use tracing_subscriber::prelude::*;
-
-    std::fs::create_dir_all(log_dir)
-        .with_context(|| format!("cannot create log folder {}", log_dir.display()))?;
-    let file = tracing_appender::rolling::Builder::new()
-        .rotation(tracing_appender::rolling::Rotation::DAILY)
-        .filename_prefix("flint-daemon")
-        .filename_suffix("log")
-        .max_log_files(lifecycle::LOG_FILES_KEPT)
-        .build(log_dir)
-        .context("cannot open the log file")?;
-    let (file_writer, guard) = tracing_appender::non_blocking(file);
-    let filter = Targets::new()
-        .with_default(tracing::Level::WARN)
-        .with_target("flint_daemon", tracing::Level::INFO)
-        .with_target("flint_sync", tracing::Level::INFO);
-    tracing_subscriber::registry()
-        .with(tracing_subscriber::fmt::layer().with_target(false))
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_ansi(false)
-                .with_writer(file_writer),
-        )
-        .with(filter)
-        .init();
-    Ok(guard)
+    flint_daemon::run_serve(flint_daemon::ServeOptions {
+        data_dir,
+        log_dir,
+        port,
+        local_only,
+        scan_plugins: !no_plugin_scan,
+        print_banner: true,
+    })
+    .await
 }
 
 fn cmd_autostart(action: AutostartAction) -> Result<()> {
@@ -810,7 +778,10 @@ fn cmd_autostart(action: AutostartAction) -> Result<()> {
     match action {
         AutostartAction::Enable => {
             autostart.enable()?;
-            println!("FLint will start when you log in ({}).", describe(&autostart));
+            println!(
+                "FLint will start when you log in ({}).",
+                describe(&autostart)
+            );
         }
         AutostartAction::Disable => {
             autostart.disable()?;
@@ -848,7 +819,11 @@ fn cmd_inspect(path: PathBuf, json: bool) -> Result<()> {
     }
     println!(
         "FL Studio: {} | BPM: {:.2} | Time Sig: {}/{} | PPQ: {}",
-        manifest.fl_version, manifest.bpm, manifest.time_sig_num, manifest.time_sig_den, manifest.ppq
+        manifest.fl_version,
+        manifest.bpm,
+        manifest.time_sig_num,
+        manifest.time_sig_den,
+        manifest.ppq
     );
     if let Some(dp) = &manifest.data_path {
         println!("Data Dir:  {dp}");

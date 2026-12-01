@@ -296,9 +296,14 @@ pub enum DaemonEvent {
         binding_id: String,
     },
     /// A job started or finished. Carries the full job, including its output or error.
-    JobUpdated { job: api::JobInfo },
+    JobUpdated {
+        // Boxed: a job carries its full output, much larger than the other events.
+        job: Box<api::JobInfo>,
+    },
     /// A session was created, joined or rotated on this machine: refresh `GET /sessions`.
     SessionsChanged,
     /// This client fell behind and `count` events were dropped: refresh all state.
-    EventsDropped { count: u64 },
+    EventsDropped {
+        count: u64,
+    },
 }

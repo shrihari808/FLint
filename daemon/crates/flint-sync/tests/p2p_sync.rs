@@ -140,7 +140,10 @@ async fn two_peer_scenario(network: NetworkMode) {
     }
 
     // --- A creates the session and pushes v1 ------------------------------------------------
-    let created = node_a.create_session("Collab", "Shri").await.expect("create");
+    let created = node_a
+        .create_session("Collab", "Shri")
+        .await
+        .expect("create");
     let sid = created.session_id.clone();
     node_a
         .publish_peer_env(
@@ -161,7 +164,10 @@ async fn two_peer_scenario(network: NetworkMode) {
     assert_eq!(v1.new_blobs, 2, ".flp + Kick.wav");
     assert_eq!(v1.parent_source, ParentSource::None);
     // Bug 4: the missing sample is reported instead of silently skipped.
-    assert_eq!(v1.missing_samples, vec![r"Samples\NotOnDisk.wav".to_string()]);
+    assert_eq!(
+        v1.missing_samples,
+        vec![r"Samples\NotOnDisk.wav".to_string()]
+    );
     assert_eq!(v1.snapshot.missing_samples.len(), 1);
 
     // --- A pushes v2 (BPM only) — Kick.wav is deduplicated ------------------------------------
@@ -174,12 +180,22 @@ async fn two_peer_scenario(network: NetworkMode) {
     // Bug 1: the parent comes from the folder's .flint record (written by push v1).
     assert_eq!(v2.parent_source, ParentSource::Workspace);
     assert_eq!(v2.snapshot.parent_ids, vec![v1.snapshot.id.clone()]);
-    assert!(v2.snapshot.diff_summary.iter().any(|l| l.contains("BPM: 124 → 128")));
+    assert!(v2
+        .snapshot
+        .diff_summary
+        .iter()
+        .any(|l| l.contains("BPM: 124 → 128")));
 
     // --- B joins; metadata syncs, files do NOT until they are needed --------------------------
-    assert_eq!(node_b.join_session(&created.invite_ticket).await.unwrap(), sid);
+    assert_eq!(
+        node_b.join_session(&created.invite_ticket).await.unwrap(),
+        sid
+    );
     assert!(
-        wait_until!(30, node_b.list_snapshots(&sid).await.unwrap_or_default().len() >= 2),
+        wait_until!(
+            30,
+            node_b.list_snapshots(&sid).await.unwrap_or_default().len() >= 2
+        ),
         "B never received the snapshot records"
     );
     let kick_hash = v2.snapshot.assets.values().next().unwrap().clone();
@@ -218,7 +234,9 @@ async fn two_peer_scenario(network: NetworkMode) {
     );
     assert!(pulled.original_flp_path.as_ref().unwrap().exists());
     assert_eq!(
-        read_workspace_record(&pulled.output_dir, &sid).unwrap().base_snapshot_id,
+        read_workspace_record(&pulled.output_dir, &sid)
+            .unwrap()
+            .base_snapshot_id,
         v2.snapshot.id
     );
 
@@ -237,14 +255,20 @@ async fn two_peer_scenario(network: NetworkMode) {
         .expect("push v3");
     assert_eq!(v3.snapshot.parent_ids, vec![v2.snapshot.id.clone()]);
     assert!(
-        wait_until!(30, node_b.list_snapshots(&sid).await.unwrap_or_default().len() >= 3),
+        wait_until!(
+            30,
+            node_b.list_snapshots(&sid).await.unwrap_or_default().len() >= 3
+        ),
         "B never received v3"
     );
 
     // --- B edits its pulled v2 and pushes: parent must be v2, not v3 (bug 1) ------------------
     std::fs::write(
         &pulled.flp_path,
-        build_test_flp(130_000, &[&kick_abs.to_string_lossy(), r"Samples\NotOnDisk.wav"]),
+        build_test_flp(
+            130_000,
+            &[&kick_abs.to_string_lossy(), r"Samples\NotOnDisk.wav"],
+        ),
     )
     .unwrap();
     let v4 = node_b
@@ -255,7 +279,10 @@ async fn two_peer_scenario(network: NetworkMode) {
     assert_eq!(v4.snapshot.parent_ids, vec![v2.snapshot.id.clone()]);
     assert!(v4.diverged_from_latest, "A pushed v3 after B's base");
     assert!(
-        v4.snapshot.diff_summary.iter().any(|l| l.contains("BPM: 128 → 130")),
+        v4.snapshot
+            .diff_summary
+            .iter()
+            .any(|l| l.contains("BPM: 128 → 130")),
         "diff must be against B's base (v2), got {:?}",
         v4.snapshot.diff_summary
     );
@@ -284,7 +311,11 @@ async fn two_peer_scenario(network: NetworkMode) {
         wait_until!(
             30,
             node_a.list_snapshots(&sid).await.unwrap_or_default().len() >= 4
-                && !node_a.list_comments(&sid, None).await.unwrap_or_default().is_empty()
+                && !node_a
+                    .list_comments(&sid, None)
+                    .await
+                    .unwrap_or_default()
+                    .is_empty()
         ),
         "A did not receive B's snapshot and comment"
     );
@@ -311,7 +342,10 @@ async fn two_peer_scenario(network: NetworkMode) {
     assert_eq!(pruned.released_blobs, 3);
     let v1_flp = iroh_blobs::Hash::from_str(&v1.snapshot.flp_blob).unwrap();
     assert!(
-        wait_until!(15, !node_a.blobs().blobs().has(v1_flp).await.unwrap_or(true)),
+        wait_until!(
+            15,
+            !node_a.blobs().blobs().has(v1_flp).await.unwrap_or(true)
+        ),
         "garbage collection should delete the released v1 .flp"
     );
     // Kept files and all history survive.
@@ -320,7 +354,13 @@ async fn two_peer_scenario(network: NetworkMode) {
 
     // --- Read-only ticket (bug 8): can read, cannot write ------------------------------------
     let read_ticket = node_a
-        .share_session(&sid, ShareOptions { read_only: true, hide_addresses: false })
+        .share_session(
+            &sid,
+            ShareOptions {
+                read_only: true,
+                hide_addresses: false,
+            },
+        )
         .await
         .unwrap();
     let node_c = start(&base.join("peer_c"), network).await;
@@ -331,7 +371,10 @@ async fn two_peer_scenario(network: NetworkMode) {
     let (sid_c, _) = node_c.join_session_read_only(&read_ticket).await.unwrap();
     assert_eq!(sid_c, sid);
     assert!(
-        wait_until!(30, node_c.list_snapshots(&sid).await.unwrap_or_default().len() >= 4),
+        wait_until!(
+            30,
+            node_c.list_snapshots(&sid).await.unwrap_or_default().len() >= 4
+        ),
         "read-only peer should still receive history"
     );
     assert!(
@@ -345,9 +388,19 @@ async fn two_peer_scenario(network: NetworkMode) {
     // --- Rotate (bug 9): history moves to a fresh namespace ----------------------------------
     let rotated = node_a.rotate_session(&sid, "Shri").await.unwrap();
     assert_ne!(rotated.created.session_id, sid);
-    let new_snaps = node_a.list_snapshots(&rotated.created.session_id).await.unwrap();
+    let new_snaps = node_a
+        .list_snapshots(&rotated.created.session_id)
+        .await
+        .unwrap();
     assert_eq!(new_snaps.len(), 4);
-    assert_eq!(node_a.list_comments(&rotated.created.session_id, None).await.unwrap().len(), 1);
+    assert_eq!(
+        node_a
+            .list_comments(&rotated.created.session_id, None)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 
     node_c.shutdown().await.unwrap();
     node_a.shutdown().await.unwrap();
@@ -366,7 +419,8 @@ async fn zip_keeps_folder_structure() {
         let mut zip = zip::ZipWriter::new(file);
         let opts = zip::write::SimpleFileOptions::default();
         zip.start_file("song.flp", opts).unwrap();
-        zip.write_all(&build_test_flp(140_000, &[r"C:\Drums\kick.wav"])).unwrap();
+        zip.write_all(&build_test_flp(140_000, &[r"C:\Drums\kick.wav"]))
+            .unwrap();
         zip.start_file("Drums/kick.wav", opts).unwrap();
         zip.write_all(b"drum kick").unwrap();
         zip.start_file("Bass/kick.wav", opts).unwrap();
@@ -391,16 +445,32 @@ async fn zip_keeps_folder_structure() {
         .await
         .unwrap();
     let keys: Vec<&String> = pushed.snapshot.assets.keys().collect();
-    assert_eq!(keys, vec!["Bass/kick.wav", "Drums/kick.wav", "Vox/Intro: Lead?.wav"]);
+    assert_eq!(
+        keys,
+        vec!["Bass/kick.wav", "Drums/kick.wav", "Vox/Intro: Lead?.wav"]
+    );
     assert!(pushed.missing_samples.is_empty());
 
     let pulled = node
-        .pull_snapshot(&created.session_id, base.join("out"), PullOptions::default())
+        .pull_snapshot(
+            &created.session_id,
+            base.join("out"),
+            PullOptions::default(),
+        )
         .await
         .unwrap();
-    assert_eq!(std::fs::read(pulled.output_dir.join("Drums/kick.wav")).unwrap(), b"drum kick");
-    assert_eq!(std::fs::read(pulled.output_dir.join("Bass/kick.wav")).unwrap(), b"bass kick");
-    assert_eq!(std::fs::read(pulled.output_dir.join("Vox/Intro_ Lead_.wav")).unwrap(), b"vox");
+    assert_eq!(
+        std::fs::read(pulled.output_dir.join("Drums/kick.wav")).unwrap(),
+        b"drum kick"
+    );
+    assert_eq!(
+        std::fs::read(pulled.output_dir.join("Bass/kick.wav")).unwrap(),
+        b"bass kick"
+    );
+    assert_eq!(
+        std::fs::read(pulled.output_dir.join("Vox/Intro_ Lead_.wav")).unwrap(),
+        b"vox"
+    );
 
     node.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(&base);

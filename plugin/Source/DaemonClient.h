@@ -125,6 +125,13 @@ public:
     void getBinding (const juce::String& bindingId, std::function<void (Result<ProjectStatus>)> cb);
     void deleteBinding (const juce::String& bindingId, std::function<void (Result<bool>)> cb);
 
+    // Daemon settings for this computer (start at login, automatic pruning, log folder).
+    void getSettings (std::function<void (Result<DaemonSettings>)> cb);
+    /** Changes only the values given. */
+    void putSettings (std::optional<int> autoPruneKeep,
+                      std::optional<bool> autoStart,
+                      std::function<void (Result<DaemonSettings>)> cb);
+
 private:
     struct HttpResponse
     {

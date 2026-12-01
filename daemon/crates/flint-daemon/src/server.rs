@@ -28,18 +28,17 @@ use axum::{
     Json, Router,
 };
 use flint_core::api::{
-    ApiError, Binding, BindingRequest, BlobPathResponse, DaemonSettings, ProjectStatus,
-    SettingsUpdate, CommentRequest, CrateRequest, CreateSessionRequest, DaemonInfo,
-    ErrorCode, HealthResponse, JobAccepted, JobInfo, JobKind, JobOutput, JobStatus, JoinResult,
-    JoinSessionRequest, JoinSessionResponse, PeerState, ProfileResponse, ProfileUpdate,
-    PruneRequest, PullRequest, PushRequest, SessionCreated, SessionState, SessionSummary,
-    ShareRequest, ShareResponse, SyncRequest, API_VERSION, DAEMON_INFO_FILE, DEFAULT_PORT,
-    TOKEN_HEADER,
+    ApiError, Binding, BindingRequest, BlobPathResponse, CommentRequest, CrateRequest,
+    CreateSessionRequest, DaemonInfo, DaemonSettings, ErrorCode, HealthResponse, JobAccepted,
+    JobInfo, JobKind, JobOutput, JobStatus, JoinResult, JoinSessionRequest, JoinSessionResponse,
+    PeerState, ProfileResponse, ProfileUpdate, ProjectStatus, PruneRequest, PullRequest,
+    PushRequest, SessionCreated, SessionState, SessionSummary, SettingsUpdate, ShareRequest,
+    ShareResponse, SyncRequest, API_VERSION, DAEMON_INFO_FILE, DEFAULT_PORT, TOKEN_HEADER,
 };
 use flint_core::{Comment, CrateItem, DaemonEvent};
 use flint_sync::{
-    NetworkMode, NodeOptions, PrefetchScope, PullOptions, PushOptions, SessionEvent,
-    ShareOptions, SyncError, SyncNode, TransferProgress,
+    NetworkMode, NodeOptions, PrefetchScope, PullOptions, PushOptions, SessionEvent, ShareOptions,
+    SyncError, SyncNode, TransferProgress,
 };
 use futures_lite::StreamExt;
 use serde::de::DeserializeOwned;
@@ -230,7 +229,10 @@ pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
     if let Some(saves) = saves {
         let st = state.clone();
         let delay = config.watch_debounce;
-        spawn_task(&state, async move { debounce_saves(st, saves, delay).await });
+        spawn_task(
+            &state,
+            async move { debounce_saves(st, saves, delay).await },
+        );
     }
     // Presence heartbeat and download progress.
     {
@@ -239,7 +241,10 @@ pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
         spawn_task(&state, async move { heartbeat(st, every).await });
         let st = state.clone();
         let transfers = state.node.subscribe_transfers();
-        spawn_task(&state, async move { forward_transfers(st, transfers).await });
+        spawn_task(
+            &state,
+            async move { forward_transfers(st, transfers).await },
+        );
     }
 
     // Reconnect every session joined in an earlier run.
@@ -460,7 +465,7 @@ where
         jobs.order.push_back(job_id.clone());
         forget_old_jobs(&mut jobs);
     }
-    state.emit(DaemonEvent::JobUpdated { job });
+    state.emit(DaemonEvent::JobUpdated { job: Box::new(job) });
 
     let st = state.clone();
     let id = job_id.clone();
@@ -484,7 +489,9 @@ where
             }
             job.clone()
         };
-        st.emit(DaemonEvent::JobUpdated { job: finished });
+        st.emit(DaemonEvent::JobUpdated {
+            job: Box::new(finished),
+        });
     });
     job_id
 }
@@ -886,7 +893,12 @@ async fn put_profile(
 async fn list_sessions(State(state): State<Arc<AppState>>) -> ApiResult<Vec<SessionSummary>> {
     let mut out = Vec::new();
     for s in state.node.list_sessions().await? {
-        let meta = state.node.get_session_meta(&s.session_id).await.ok().flatten();
+        let meta = state
+            .node
+            .get_session_meta(&s.session_id)
+            .await
+            .ok()
+            .flatten();
         out.push(SessionSummary {
             session_id: s.session_id,
             meta,
@@ -1321,7 +1333,9 @@ async fn put_binding(
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("flp"));
     if !is_flp {
-        return Err(ApiErr::bad_request("flp_path must be an FL Studio .flp file"));
+        return Err(ApiErr::bad_request(
+            "flp_path must be an FL Studio .flp file",
+        ));
     }
     let now = unix_now();
     let created_at = state

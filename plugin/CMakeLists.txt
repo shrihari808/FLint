@@ -5,7 +5,15 @@ cmake_minimum_required(VERSION 3.22)
 set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "macOS architectures")
 set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version")
 
-project(FLint VERSION 0.2.0 LANGUAGES C CXX)
+# One version for the whole project lives in ../VERSION (e.g. "0.3.0-beta.1"). CMake and JUCE
+# need the numeric part; the full string is passed to the code as FLINT_VERSION_STRING.
+file(STRINGS "${CMAKE_CURRENT_LIST_DIR}/../VERSION" FLINT_VERSION_FULL LIMIT_COUNT 1)
+string(REGEX MATCH "^[0-9]+[.][0-9]+[.][0-9]+" FLINT_VERSION_NUMERIC "${FLINT_VERSION_FULL}")
+if(NOT FLINT_VERSION_NUMERIC)
+    message(FATAL_ERROR "VERSION must start with MAJOR.MINOR.PATCH, got '${FLINT_VERSION_FULL}'")
+endif()
+
+project(FLint VERSION ${FLINT_VERSION_NUMERIC} LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -80,6 +88,7 @@ target_compile_definitions(FLint
         JUCE_USE_CURL=0
         JUCE_USE_FLAC=1
         JUCE_VST3_CAN_REPLACE_VST2=0
+        FLINT_VERSION_STRING="${FLINT_VERSION_FULL}"
 )
 
 target_link_libraries(FLint

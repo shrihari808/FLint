@@ -1,0 +1,327 @@
+# Builds every FLint download and publishes a GitHub Release.
+#
+# - Push a tag `vX.Y.Z` or `vX.Y.Z-beta.N` (equal to the VERSION file) -> builds and publishes a
+#   GitHub Release (marked pre-release when the version has a `-` suffix).
+# - Push a branch `release/**` -> dry run: builds and packages everything and uploads it as a
+#   workflow artifact, but publishes nothing.
+#
+# Downloads produced (see checklist 9.4):
+#   FLint-<v>-windows-x64-setup.exe        per-user installer: daemon + FLint.vst3 + start at login
+#   FLint-<v>-macos-universal.zip          FLint.vst3 + FLint.component + daemon + Install/Uninstall scripts
+#   flint-daemon-<v>-windows-x64.zip       daemon only (CLI / seeder)
+#   flint-daemon-<v>-macos-universal.tar.gz
+#   flint-daemon-<v>-linux-x64.tar.gz      daemon only, for seeders (VPS / Raspberry Pi)
+#   flint-daemon-<v>-linux-arm64.tar.gz
+#   THIRD_PARTY_NOTICES.txt, SHA256SUMS
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+    branches: ["release/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: Check version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+      publish: ${{ steps.v.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        name: VERSION, Cargo.toml and the tag must agree
+        run: |
+          V="$(tr -d '\r\n' < VERSION)"
+          CARGO_V="$(grep -m1 -E '^version = "' daemon/Cargo.toml | sed -E 's/^version = "(.*)"/\1/')"
+          echo "VERSION=$V  Cargo=$CARGO_V  ref=$GITHUB_REF"
+          [ "$V" = "$CARGO_V" ] || { echo "::error::daemon/Cargo.toml version ($CARGO_V) != VERSION ($V)"; exit 1; }
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            [ "$GITHUB_REF_NAME" = "v$V" ] || { echo "::error::tag $GITHUB_REF_NAME != v$V (VERSION file)"; exit 1; }
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          if [[ "$V" == *-* ]]; then echo "prerelease=true" >> "$GITHUB_OUTPUT"; else echo "prerelease=false" >> "$GITHUB_OUTPUT"; fi
+
+  # ---------------------------------------------------------------------------------------------
+  # Daemon
+  # ---------------------------------------------------------------------------------------------
+  daemon-windows:
+    name: Daemon (Windows x64)
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: daemon }
+      - name: Build
+        working-directory: daemon
+        run: cargo build --release --locked -p flint-daemon --bins
+      - uses: actions/upload-artifact@v4
+        with:
+          name: daemon-windows
+          path: |
+            daemon/target/release/flint-daemon.exe
+            daemon/target/release/flintd.exe
+
+  daemon-macos:
+    name: Daemon (macOS universal)
+    needs: version
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: "aarch64-apple-darwin,x86_64-apple-darwin" }
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: daemon }
+      - name: Build arm64 + x86_64 and merge
+        working-directory: daemon
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked -p flint-daemon --bins --target "$t"
+          done
+          mkdir -p ../dist
+          for b in flint-daemon flintd; do
+            lipo -create -output "../dist/$b" \
+              "target/aarch64-apple-darwin/release/$b" "target/x86_64-apple-darwin/release/$b"
+            codesign --force --sign - "../dist/$b"   # ad-hoc: required to run on Apple Silicon
+            lipo -info "../dist/$b"
+          done
+          tar -czf ../daemon-macos.tgz -C ../dist flint-daemon flintd
+      - uses: actions/upload-artifact@v4
+        with: { name: daemon-macos, path: daemon-macos.tgz }
+
+  daemon-linux:
+    name: Daemon (Linux ${{ matrix.arch }})
+    needs: version
+    strategy:
+      matrix:
+        include:
+          - { arch: x64, runner: ubuntu-latest }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: daemon }
+      - name: Build and package
+        run: |
+          V="${{ needs.version.outputs.version }}"
+          (cd daemon && cargo build --release --locked -p flint-daemon --bins)
+          D="flint-daemon-$V-linux-${{ matrix.arch }}"
+          mkdir -p "$D"
+          cp daemon/target/release/flint-daemon daemon/target/release/flintd "$D/"
+          cp LICENSE.md "$D/"
+          cp daemon/LICENSE "$D/LICENSE-daemon-MIT.txt"
+          cp installer/linux/README-seeder.md "$D/README.md"
+          tar -czf "$D.tar.gz" "$D"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: daemon-linux-${{ matrix.arch }}
+          path: flint-daemon-*-linux-*.tar.gz
+
+  # ---------------------------------------------------------------------------------------------
+  # Plugin
+  # ---------------------------------------------------------------------------------------------
+  plugin-windows:
+    name: Plugin (Windows)
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          cmake -S plugin -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release --parallel
+      - name: Collect FLint.vst3
+        shell: pwsh
+        run: |
+          $vst3 = Get-ChildItem build -Recurse -Directory -Filter FLint.vst3 |
+                  Where-Object { $_.FullName -match 'FLint_artefacts' } | Select-Object -First 1
+          if (-not $vst3) { throw "FLint.vst3 not found" }
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item -Recurse $vst3.FullName out/FLint.vst3
+          Get-ChildItem -Recurse out | Select-Object FullName
+      - uses: actions/upload-artifact@v4
+        with: { name: plugin-windows, path: out/ }
+
+  plugin-macos:
+    name: Plugin (macOS universal)
+    needs: version
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (VST3 + AU, arm64 + x86_64)
+        run: |
+          cmake -S plugin -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release --parallel
+      - name: Collect, ad-hoc sign, validate the AU
+        run: |
+          mkdir -p out
+          cp -R "$(find build -path '*FLint_artefacts*' -name 'FLint.vst3' -type d | head -n 1)" out/
+          cp -R "$(find build -path '*FLint_artefacts*' -name 'FLint.component' -type d | head -n 1)" out/
+          codesign --force --deep --sign - out/FLint.vst3
+          codesign --force --deep --sign - out/FLint.component
+          lipo -info out/FLint.vst3/Contents/MacOS/FLint
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R out/FLint.component ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar || true
+          auval -v aufx Flnt Flnt
+          tar -czf plugin-macos.tgz -C out FLint.vst3 FLint.component
+      - uses: actions/upload-artifact@v4
+        with: { name: plugin-macos, path: plugin-macos.tgz }
+
+  # ---------------------------------------------------------------------------------------------
+  # Notices
+  # ---------------------------------------------------------------------------------------------
+  notices:
+    name: Third-party notices
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Generate THIRD_PARTY_NOTICES.txt
+        run: |
+          # Same JUCE version as plugin/CMakeLists.txt
+          JUCE_TAG="$(grep -m1 -E 'GIT_TAG' plugin/CMakeLists.txt | awk '{print $2}')"
+          git clone --depth 1 --branch "$JUCE_TAG" https://github.com/juce-framework/JUCE.git juce-src
+          python3 scripts/third_party_notices.py --daemon daemon --out THIRD_PARTY_NOTICES.txt --juce-dir juce-src
+      - uses: actions/upload-artifact@v4
+        with: { name: notices, path: THIRD_PARTY_NOTICES.txt }
+
+  # ---------------------------------------------------------------------------------------------
+  # Packages
+  # ---------------------------------------------------------------------------------------------
+  package-windows:
+    name: Package (Windows)
+    needs: [version, daemon-windows, plugin-windows, notices]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: daemon-windows, path: stage }
+      - uses: actions/download-artifact@v4
+        with: { name: plugin-windows, path: stage }
+      - uses: actions/download-artifact@v4
+        with: { name: notices, path: stage/docs }
+      - name: Stage docs and licences
+        shell: pwsh
+        run: |
+          Copy-Item LICENSE.md stage/LICENSE.txt
+          Copy-Item README.md, LICENSE.md stage/docs/
+          Copy-Item plugin/LICENSE stage/docs/LICENSE-plugin-AGPL-3.0.txt
+          Copy-Item daemon/LICENSE stage/docs/LICENSE-daemon-MIT.txt
+          Get-ChildItem -Recurse stage | Select-Object FullName
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y; }
+          if (-not (Test-Path $iscc)) { throw "Inno Setup not found" }
+          $v = "${{ needs.version.outputs.version }}"
+          & $iscc "/DAppVersion=$v" "/DStageDir=$PWD\stage" "/DOutputDir=$PWD\dist" installer\windows\FLint.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+      - name: Daemon-only zip
+        shell: pwsh
+        run: |
+          $v = "${{ needs.version.outputs.version }}"
+          $d = "flint-daemon-$v-windows-x64"
+          New-Item -ItemType Directory -Force $d | Out-Null
+          Copy-Item stage/flint-daemon.exe, stage/flintd.exe, LICENSE.md $d/
+          Copy-Item daemon/LICENSE "$d/LICENSE-daemon-MIT.txt"
+          Compress-Archive -Path $d -DestinationPath "dist/$d.zip"
+      - uses: actions/upload-artifact@v4
+        with: { name: package-windows, path: dist/ }
+
+  package-macos:
+    name: Package (macOS)
+    needs: [version, daemon-macos, plugin-macos, notices]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: daemon-macos }
+      - uses: actions/download-artifact@v4
+        with: { name: plugin-macos }
+      - uses: actions/download-artifact@v4
+        with: { name: notices }
+      - name: Zip with install scripts
+        run: |
+          V="${{ needs.version.outputs.version }}"
+          P="FLint-$V-macos"
+          mkdir -p "$P" dist
+          tar -xzf daemon-macos.tgz -C "$P"
+          tar -xzf plugin-macos.tgz -C "$P"
+          cp "installer/macos/Install FLint.command" "installer/macos/Uninstall FLint.command" "$P/"
+          chmod +x "$P/Install FLint.command" "$P/Uninstall FLint.command" "$P/flint-daemon" "$P/flintd"
+          cp README.md LICENSE.md THIRD_PARTY_NOTICES.txt "$P/"
+          cp plugin/LICENSE "$P/LICENSE-plugin-AGPL-3.0.txt"
+          cp daemon/LICENSE "$P/LICENSE-daemon-MIT.txt"
+          ditto -c -k --sequesterRsrc --keepParent "$P" "dist/FLint-$V-macos-universal.zip"
+          D="flint-daemon-$V-macos-universal"
+          mkdir -p "$D"
+          cp "$P/flint-daemon" "$P/flintd" LICENSE.md "$D/"
+          cp daemon/LICENSE "$D/LICENSE-daemon-MIT.txt"
+          tar -czf "dist/$D.tar.gz" "$D"
+          ls -la dist
+      - uses: actions/upload-artifact@v4
+        with: { name: package-macos, path: dist/ }
+
+  # ---------------------------------------------------------------------------------------------
+  # Publish
+  # ---------------------------------------------------------------------------------------------
+  release:
+    name: ${{ needs.version.outputs.publish == 'true' && 'Publish release' || 'Dry run (no release)' }}
+    needs: [version, package-windows, package-macos, daemon-linux, notices]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: artifacts }
+      - name: Collect files, checksums and notes
+        run: |
+          V="${{ needs.version.outputs.version }}"
+          mkdir -p release
+          cp artifacts/package-windows/* artifacts/package-macos/* release/
+          cp artifacts/daemon-linux-*/*.tar.gz release/
+          cp artifacts/notices/THIRD_PARTY_NOTICES.txt release/
+          (cd release && sha256sum * > SHA256SUMS)
+          sed -e "s/__VERSION__/$V/g" -e "s|__REPO__|${GITHUB_REPOSITORY}|g" -e "s|__SHA__|${GITHUB_SHA}|g" \
+            .github/release-notes.md > release-notes.md
+          ls -la release
+          cat release/SHA256SUMS
+      - name: Upload dry-run bundle
+        if: needs.version.outputs.publish != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dry-run-${{ needs.version.outputs.version }}
+          path: |
+            release/
+            release-notes.md
+      - name: Publish GitHub Release
+        if: needs.version.outputs.publish == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: FLint ${{ needs.version.outputs.version }}
+          body_path: release-notes.md
+          prerelease: ${{ needs.version.outputs.prerelease == 'true' }}
+          files: release/*
+          fail_on_unmatched_files: true

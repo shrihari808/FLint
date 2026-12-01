@@ -151,6 +151,28 @@ struct ApiError
     }
 };
 
+/** `GET/PUT /settings`: daemon settings for this computer. */
+struct DaemonSettings
+{
+    int autoPruneKeep = 20;        // keep the newest N snapshots' files; 0 = automatic pruning off
+    bool autoStart = false;        // start the daemon at login
+    bool autoStartSupported = false;
+    juce::String logDir;
+
+    static DaemonSettings fromVar (const juce::var& v)
+    {
+        DaemonSettings s;
+        if (auto* obj = v.getDynamicObject())
+        {
+            s.autoPruneKeep      = (int) obj->getProperty ("auto_prune_keep");
+            s.autoStart          = (bool) obj->getProperty ("auto_start");
+            s.autoStartSupported = (bool) obj->getProperty ("auto_start_supported");
+            s.logDir             = obj->getProperty ("log_dir").toString();
+        }
+        return s;
+    }
+};
+
 /** `GET/PUT /bindings/{binding_id}`: a plugin instance's binding on this machine plus what a
     push from it would record right now (ARCHITECTURE.md §5.4). */
 struct ProjectStatus

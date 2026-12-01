@@ -1,8 +1,6 @@
 //! Installed VST2/VST3/CLAP scanner and missing-plugin compatibility checker.
 
-use flint_core::{
-    CompatibilityReport, MissingPluginWarning, PeerEnvironment, ProjectManifest,
-};
+use flint_core::{CompatibilityReport, MissingPluginWarning, PeerEnvironment, ProjectManifest};
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -339,7 +337,15 @@ pub fn normalize_plugin_key(name: &str) -> String {
 fn clean_display_name(raw: &str) -> String {
     let mut s = raw.trim().to_string();
     for suffix in [
-        ".vst3", ".vst", ".dll", ".clap", " (x64)", " (64-bit)", " (x86)", "_x64", "_64bit",
+        ".vst3",
+        ".vst",
+        ".dll",
+        ".clap",
+        " (x64)",
+        " (64-bit)",
+        " (x86)",
+        "_x64",
+        "_64bit",
         " x64",
     ] {
         if s.to_ascii_lowercase().ends_with(suffix) {
@@ -453,7 +459,11 @@ mod tests {
         let home = Path::new("/Users/alex");
         let user = per_user_plugin_dirs(PluginOs::MacOs, Some(home), None);
         for sub in ["VST3", "VST", "CLAP", "Components"] {
-            let expected = home.join("Library").join("Audio").join("Plug-Ins").join(sub);
+            let expected = home
+                .join("Library")
+                .join("Audio")
+                .join("Plug-Ins")
+                .join(sub);
             assert!(user.contains(&expected), "missing per-user {sub}");
         }
         // Windows-only inputs don't leak into the macOS list.
@@ -479,17 +489,14 @@ mod tests {
     #[test]
     fn mac_bundles_are_recorded_without_recursing_into_them() {
         // On macOS .vst3 / .component / .vst plugins are folders (bundles).
-        let dir = std::env::temp_dir().join(format!(
-            "flint_scan_bundles_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("flint_scan_bundles_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Serum2.vst3/Contents/MacOS")).unwrap();
         std::fs::create_dir_all(dir.join("RC-20 Retro Color.component/Contents/MacOS")).unwrap();
         std::fs::create_dir_all(dir.join("Vendor/ShaperBox 3.vst/Contents")).unwrap();
         // A plugin-looking file inside a bundle must not be listed separately.
         std::fs::write(dir.join("Serum2.vst3/Contents/MacOS/Inner.vst3"), b"x").unwrap();
-        let found = scan_plugin_dirs(&[dir.clone()]);
+        let found = scan_plugin_dirs(std::slice::from_ref(&dir));
         assert_eq!(found, vec!["RC-20 Retro Color", "Serum2", "ShaperBox 3"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -515,7 +522,10 @@ mod tests {
         std::fs::write(gens.join("readme.txt"), b"").unwrap();
 
         let names = scan_fl_plugin_database(&root);
-        assert_eq!(names, vec!["RC-20 Retro Color".to_string(), "Serum".to_string()]);
+        assert_eq!(
+            names,
+            vec!["RC-20 Retro Color".to_string(), "Serum".to_string()]
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -544,10 +554,7 @@ mod tests {
             mixer_inserts: vec![MixerInsertInfo {
                 index: 2,
                 name: "Insert 2".into(),
-                fx_plugins: vec![
-                    "Fruity Parametric EQ 2".into(),
-                    "RC-20 Retro Color".into(),
-                ],
+                fx_plugins: vec!["Fruity Parametric EQ 2".into(), "RC-20 Retro Color".into()],
                 ..Default::default()
             }],
             ..Default::default()
@@ -563,7 +570,9 @@ mod tests {
         let report = check_compatibility(&manifest, &peer);
         assert_eq!(report.missing_plugins.len(), 1);
         assert_eq!(report.missing_plugins[0].plugin_name, "RC-20 Retro Color");
-        assert!(report.missing_plugins[0].location.contains("Mixer Insert 2"));
+        assert!(report.missing_plugins[0]
+            .location
+            .contains("Mixer Insert 2"));
         assert!(report.fl_version_mismatch.is_some());
     }
 }

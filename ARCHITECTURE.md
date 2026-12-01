@@ -85,7 +85,8 @@ FLint ships for **Windows and macOS** (Apple Silicon and Intel), the two platfor
 | FL plugin database | `Documents\Image-Line\<FL>\Presets\Plugin database\Installed` | `~/Documents/Image-Line/<FL>/Presets/Plugin database/Installed` |
 | Default pull folder | `Documents\FLint\<session>` | `~/Documents/FLint/<session>` |
 | Private files | protected by the per-user AppData ACL | `0600` files, `0700` data folder |
-| Auto-start (`flint-daemon autostart enable`, or `PUT /settings`) | per-user `HKCU\...\Run` value `FLint` | per-user LaunchAgent `~/Library/LaunchAgents/dev.flint.daemon.plist` |
+| Daemon install (release) | `%LOCALAPPDATA%\Programs\FLint\` (`flint-daemon.exe` CLI + `flintd.exe`) | `~/Library/Application Support/dev.FLint.FLint/bin/` (`flint-daemon` + `flintd`) |
+| Auto-start (installer, `flint-daemon autostart enable`, or `PUT /settings`) | per-user `HKCU\...\Run` value `FLint` → `flintd.exe` (no console window) | per-user LaunchAgent `~/Library/LaunchAgents/dev.flint.daemon.plist` → `flintd` |
 | Log files (`flint-daemon logs`) | `<data folder>\logs\` | `~/Library/Logs/FLint/` |
 
 ### Core Architectural Rules (Eliminating All V1 Pitfalls)
