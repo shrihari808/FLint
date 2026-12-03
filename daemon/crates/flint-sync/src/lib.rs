@@ -20,6 +20,8 @@ pub enum SyncError {
     SnapshotNotFound(String),
     #[error("invalid session ID '{0}': {1}")]
     InvalidSessionId(String, String),
+    #[error("invalid snapshot record from a collaborator: {0}")]
+    InvalidSnapshot(String),
     #[error("invalid invite ticket: {0}")]
     InvalidTicket(String),
     #[error("invalid blob hash '{0}': {1}")]

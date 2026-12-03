@@ -330,9 +330,16 @@ async fn security_discovery_and_basic_endpoints() {
     assert_eq!((status, body["code"].as_str()), (400, Some("bad_request")));
     // Pulling from an empty session: the job fails with a specific code.
     let (status, body) = client
-        .post(&format!("/sessions/{sid}/pull"), json!({"wait_secs": 1}))
+        .post(&format!("/sessions/{sid}/pull"), json!({"wait_secs": 2}))
         .await;
     assert_eq!(status, 200, "{body}");
+    // A second pull of the same session while the first runs (a double click) gets the same
+    // job instead of writing a second copy.
+    let (status, again) = client
+        .post(&format!("/sessions/{sid}/pull"), json!({"wait_secs": 2}))
+        .await;
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["job_id"], body["job_id"], "duplicate pull started");
     let job = client.wait_job(body["job_id"].as_str().unwrap(), 10).await;
     assert_eq!(job.status, JobStatus::Failed);
     assert_eq!(

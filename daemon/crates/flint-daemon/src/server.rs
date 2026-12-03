@@ -35,7 +35,7 @@ use flint_core::api::{
     PushRequest, SessionCreated, SessionState, SessionSummary, SettingsUpdate, ShareRequest,
     ShareResponse, SyncRequest, API_VERSION, DAEMON_INFO_FILE, DEFAULT_PORT, TOKEN_HEADER,
 };
-use flint_core::{Comment, CrateItem, DaemonEvent};
+use flint_core::{short, Comment, CrateItem, DaemonEvent};
 use flint_sync::{
     NetworkMode, NodeOptions, PrefetchScope, PullOptions, PushOptions, SessionEvent, ShareOptions,
     SyncError, SyncNode, TransferProgress,
@@ -57,6 +57,13 @@ use tokio::task::JoinHandle;
 const MAX_FINISHED_JOBS: usize = 200;
 /// Default seconds to wait for peers in pull / sync / join jobs.
 const DEFAULT_WAIT_SECS: u64 = 30;
+/// Longest wait a client may ask for. Larger values would overflow the deadline arithmetic.
+const MAX_WAIT_SECS: u64 = 3600;
+
+/// The wait a request asked for (or the default), clamped to [`MAX_WAIT_SECS`].
+fn wait_from(requested: Option<u64>) -> Duration {
+    Duration::from_secs(requested.unwrap_or(DEFAULT_WAIT_SECS).min(MAX_WAIT_SECS))
+}
 
 // -----------------------------------------------------------------------------
 // Configuration and lifecycle
@@ -422,7 +429,7 @@ impl AppState {
             .ok()
             .and_then(|envs| envs.into_iter().find(|e| e.node_id == node_id))
             .map(|e| e.display_name)
-            .unwrap_or_else(|| format!("Peer {}", &node_id[..8.min(node_id.len())]))
+            .unwrap_or_else(|| format!("Peer {}", short(node_id, 8)))
     }
 }
 
@@ -444,6 +451,12 @@ struct Jobs {
     order: VecDeque<String>,
 }
 
+/// Pull and push of the same session never run twice at once: a second request (a double
+/// click, two FLint windows) gets the running job's id instead of writing the same files again.
+fn dedupes(kind: JobKind) -> bool {
+    matches!(kind, JobKind::Pull | JobKind::Push)
+}
+
 fn spawn_job<F>(state: &Arc<AppState>, kind: JobKind, session_id: &str, work: F) -> String
 where
     F: Future<Output = Result<JobOutput, ApiErr>> + Send + 'static,
@@ -461,6 +474,13 @@ where
     };
     {
         let mut jobs = state.jobs.lock().unwrap();
+        if dedupes(kind) {
+            if let Some(running) = jobs.by_id.values().find(|j| {
+                j.kind == kind && j.session_id == session_id && j.status == JobStatus::Running
+            }) {
+                return running.job_id.clone();
+            }
+        }
         jobs.by_id.insert(job_id.clone(), job.clone());
         jobs.order.push_back(job_id.clone());
         forget_old_jobs(&mut jobs);
@@ -470,7 +490,19 @@ where
     let st = state.clone();
     let id = job_id.clone();
     spawn_task(state, async move {
-        let result = work.await;
+        // Run the work in its own task so a panic fails the job instead of leaving it
+        // "running" forever (which would also block every later pull or push of the session).
+        let result = match tokio::spawn(work).await {
+            Ok(result) => result,
+            Err(err) => {
+                tracing::error!("{kind:?} job {id} crashed: {err}");
+                Err(ApiErr::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    ErrorCode::Internal,
+                    "the job crashed unexpectedly; see the FLint log for details",
+                ))
+            }
+        };
         let finished = {
             let mut jobs = st.jobs.lock().unwrap();
             let Some(job) = jobs.by_id.get_mut(&id) else {
@@ -684,7 +716,9 @@ impl From<SyncError> for ApiErr {
             SyncError::BlobUnavailable(_) | SyncError::BlobsUnavailable(_) => {
                 (StatusCode::SERVICE_UNAVAILABLE, ErrorCode::BlobsUnavailable)
             }
-            SyncError::Flp(_) => (StatusCode::UNPROCESSABLE_ENTITY, ErrorCode::ParseError),
+            SyncError::Flp(_) | SyncError::InvalidSnapshot(_) => {
+                (StatusCode::UNPROCESSABLE_ENTITY, ErrorCode::ParseError)
+            }
             SyncError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
                 (StatusCode::BAD_REQUEST, ErrorCode::BadRequest)
             }
@@ -1094,7 +1128,7 @@ async fn pull(
     let job_id = spawn_job(&state, JobKind::Pull, &session_id, async move {
         let options = PullOptions {
             snapshot_id: req.snapshot_id,
-            wait: Duration::from_secs(req.wait_secs.unwrap_or(DEFAULT_WAIT_SECS)),
+            wait: wait_from(req.wait_secs),
             rewrite_sample_paths: req.rewrite_sample_paths,
         };
         let result = st.node.pull_snapshot(&sid, &out_dir, options).await?;
@@ -1116,7 +1150,7 @@ async fn default_pull_dir(state: &AppState, session_id: &str) -> PathBuf {
         .flatten()
         .map(|m| sanitize_folder_name(&m.name))
         .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| session_id[..12.min(session_id.len())].to_string());
+        .unwrap_or_else(|| short(session_id, 12).to_string());
     base.join(name)
 }
 
@@ -1143,7 +1177,7 @@ async fn sync(
     let st = state.clone();
     let sid = session_id.clone();
     let job_id = spawn_job(&state, JobKind::Sync, &session_id, async move {
-        let wait = Duration::from_secs(req.wait_secs.unwrap_or(DEFAULT_WAIT_SECS));
+        let wait = wait_from(req.wait_secs);
         st.node.resume_sync(&sid).await?;
         let scope = if req.all {
             PrefetchScope::All
@@ -1293,7 +1327,7 @@ async fn blob_path(
     Query(query): Query<BlobQuery>,
 ) -> ApiResult<BlobPathResponse> {
     let name = query.name.unwrap_or_else(|| "blob.bin".to_string());
-    let wait = Duration::from_secs(query.wait_secs.unwrap_or(DEFAULT_WAIT_SECS));
+    let wait = wait_from(query.wait_secs);
     let cache_dir = state.data_dir.join("cache");
     let path = state
         .node

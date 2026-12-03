@@ -6,6 +6,28 @@ pub mod api;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// The first `n` characters of `s`, for short ids in names and messages. Never splits a
+/// multi-byte character, so it is safe on ids that came from a collaborator or an API caller.
+pub fn short(s: &str, n: usize) -> &str {
+    match s.char_indices().nth(n) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+#[cfg(test)]
+mod short_tests {
+    use super::short;
+
+    #[test]
+    fn never_splits_a_character() {
+        assert_eq!(short("abcdefghij", 8), "abcdefgh");
+        assert_eq!(short("abc", 8), "abc");
+        assert_eq!(short("", 8), "");
+        assert_eq!(short("\u{3000}\u{3000}abc", 2), "\u{3000}\u{3000}");
+    }
+}
+
 /// Normalized summary extracted from an FL Studio `.flp` project file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectManifest {

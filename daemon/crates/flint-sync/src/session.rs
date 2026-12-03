@@ -1,6 +1,6 @@
 use crate::{SyncError, SyncNode};
 use anyhow::Context;
-use flint_core::{Comment, CrateItem, PeerEnvironment, ProjectManifest, Snapshot};
+use flint_core::{short, Comment, CrateItem, PeerEnvironment, ProjectManifest, Snapshot};
 use futures_lite::StreamExt;
 use iroh::{EndpointAddr, EndpointId};
 use iroh_blobs::Hash;
@@ -488,8 +488,12 @@ impl SyncNode {
             )
             .await?;
 
+        // The snapshot record comes from a collaborator, so its id and file name must never be
+        // able to point outside `target_dir`.
+        let snapshot_dir = snapshot_dir_name(&snapshot.id)?;
+
         // Never write into an existing folder: it may be a previous pull you have been editing.
-        let out_dir = unique_dir(&target_dir.as_ref().join(&snapshot.id));
+        let out_dir = unique_dir(&target_dir.as_ref().join(snapshot_dir));
         std::fs::create_dir_all(&out_dir)?;
 
         let mut files_written = 0usize;
@@ -506,7 +510,7 @@ impl SyncNode {
         }
 
         let flp_hash = parse_hash(&snapshot.flp_blob)?;
-        let flp_path = out_dir.join(portable_file_name(&snapshot.flp_filename));
+        let flp_path = out_dir.join(flp_file_name(&snapshot.flp_filename));
         self.export_blob_to_path(flp_hash, &flp_path).await?;
         files_written += 1;
 
@@ -848,11 +852,9 @@ impl SyncNode {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("blob.bin");
-        let dest = cache_dir.as_ref().join(format!(
-            "{}_{}",
-            &hash_str[..8.min(hash_str.len())],
-            safe_name
-        ));
+        let dest = cache_dir
+            .as_ref()
+            .join(format!("{}_{}", short(hash_str.trim(), 8), safe_name));
         if !dest.exists() {
             let deadline = tokio::time::Instant::now() + wait;
             self.fetch_blobs(session_id, &[hash_str.to_string()], None, deadline)
@@ -1681,6 +1683,23 @@ fn sanitize_rel_key(raw: &str) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
+/// The folder name for a pulled snapshot. Snapshot ids are ULIDs; anything else (a path, `..`,
+/// an absolute path written by a malicious collaborator) is rejected.
+fn snapshot_dir_name(id: &str) -> Result<String, SyncError> {
+    Ulid::from_string(id)
+        .map(|u| u.to_string())
+        .map_err(|_| SyncError::InvalidSnapshot(format!("bad snapshot id '{}'", short(id, 40))))
+}
+
+/// The local file name for a pulled `.flp`: only the last path segment of the name the author
+/// recorded, made portable, so it can never escape the pull folder.
+fn flp_file_name(recorded: &str) -> String {
+    match path_segments(recorded).last() {
+        Some(name) => portable_file_name(name),
+        None => "project.flp".to_string(),
+    }
+}
+
 /// Join an asset key under `root` for writing, making every segment a valid file name on
 /// Windows, macOS and Linux (see [`portable_file_name`]).
 fn sanitize_relative_join(root: &Path, rel: &str) -> PathBuf {
@@ -1847,6 +1866,31 @@ mod tests {
         assert_ne!(next, base);
         assert!(next.to_string_lossy().ends_with("-2"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pulled_flp_name_never_escapes_the_pull_folder() {
+        assert_eq!(flp_file_name("song.flp"), "song.flp");
+        assert_eq!(flp_file_name(r"..\..\AppData\Startup\x.bat"), "x.bat");
+        assert_eq!(flp_file_name("../../../.zshrc"), ".zshrc");
+        assert_eq!(flp_file_name("/etc/passwd"), "passwd");
+        assert_eq!(flp_file_name(r"C:\Windows\x.flp"), "x.flp");
+        assert_eq!(flp_file_name("C:"), "project.flp");
+        assert_eq!(flp_file_name(".."), "project.flp");
+        assert_eq!(flp_file_name(""), "project.flp");
+        assert_eq!(flp_file_name("Intro: Vox?.flp"), "Intro_ Vox_.flp");
+    }
+
+    #[test]
+    fn snapshot_dir_must_be_a_ulid() {
+        let id = Ulid::new().to_string();
+        assert_eq!(snapshot_dir_name(&id).unwrap(), id);
+        for bad in ["..", "../x", r"..\..\x", "/abs", "C:", "", "01SNAP"] {
+            assert!(
+                matches!(snapshot_dir_name(bad), Err(SyncError::InvalidSnapshot(_))),
+                "{bad:?} must be rejected"
+            );
+        }
     }
 
     #[test]
