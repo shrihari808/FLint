@@ -860,6 +860,16 @@ fn cmd_inspect(path: PathBuf, json: bool) -> Result<()> {
         println!("  {label} -> {fx}");
     }
 
+    match manifest.flint_instances.as_deref() {
+        Some([]) | None => println!("\nFLint: not saved in this project"),
+        Some(found) => {
+            println!("\nFLint instances ({}):", found.len());
+            for f in found {
+                println!("  {} (binding {})", f.role, f.binding_id);
+            }
+        }
+    }
+
     println!("\nPatterns ({}):", manifest.patterns.len());
     for pat in &manifest.patterns {
         println!(

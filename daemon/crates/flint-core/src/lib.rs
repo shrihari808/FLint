@@ -45,6 +45,34 @@ pub struct ProjectManifest {
     /// Playlist arrangements (clip placement). Missing in manifests written before v0.2.1.
     #[serde(default)]
     pub arrangements: Vec<ArrangementInfo>,
+    /// FLint plugin instances saved in the project. `None` in manifests written before
+    /// 0.3.0-beta.3, which never looked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flint_instances: Option<Vec<FlintInstance>>,
+}
+
+impl ProjectManifest {
+    /// Whether FLint is saved in this project; `None` when the manifest predates the check.
+    pub fn flint_saved(&self) -> Option<bool> {
+        self.flint_instances.as_ref().map(|v| !v.is_empty())
+    }
+}
+
+/// A FLint plugin instance found in a saved project, read from its plugin state
+/// (`<FLintState bindingId=".." role=".."/>`, written by the plugin's `getStateInformation`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlintInstance {
+    pub binding_id: String,
+    pub role: String,
+}
+
+/// The rule every binding id follows (the daemon's `/bindings/{id}` and the plugin's ids):
+/// 8 to 64 characters of `A-Z a-z 0-9 _ -`.
+pub fn is_valid_binding_id(id: &str) -> bool {
+    (8..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 impl Default for ProjectManifest {
@@ -62,6 +90,7 @@ impl Default for ProjectManifest {
             patterns: Vec::new(),
             samples: Vec::new(),
             arrangements: Vec::new(),
+            flint_instances: None,
         }
     }
 }

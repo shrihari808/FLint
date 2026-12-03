@@ -1,5 +1,7 @@
 use crate::FlpError;
-use flint_core::{ArrangementInfo, ChannelInfo, MixerInsertInfo, PatternInfo, ProjectManifest};
+use flint_core::{
+    ArrangementInfo, ChannelInfo, FlintInstance, MixerInsertInfo, PatternInfo, ProjectManifest,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -199,6 +201,7 @@ pub fn parse_flp_bytes(bytes: &[u8]) -> Result<ProjectManifest, FlpError> {
     let mut sample_set: BTreeSet<String> = BTreeSet::new();
     let mut pending_slot = PendingSlot::default();
     let mut arrangements: BTreeMap<u16, ArrangementBuilder> = BTreeMap::new();
+    let mut flint_instances: Vec<FlintInstance> = Vec::new();
     // Projects older than FL 12.9 have a single implicit arrangement with no "new arrangement" event.
     let mut current_arrangement: u16 = 0;
 
@@ -379,43 +382,46 @@ pub fn parse_flp_bytes(bytes: &[u8]) -> Result<ProjectManifest, FlpError> {
                             ParseContext::Project => {}
                         }
                     }
-                    DATA_PLUGIN_STATE => match ctx {
-                        ParseContext::Channel(ch_idx) => {
-                            if let Some(ch) = channels.get_mut(&ch_idx) {
-                                ch.plugin_state_hash = Some(short_hash(payload));
-                                let is_wrapper = ch
+                    DATA_PLUGIN_STATE => {
+                        collect_flint_states(payload, &mut flint_instances);
+                        match ctx {
+                            ParseContext::Channel(ch_idx) => {
+                                if let Some(ch) = channels.get_mut(&ch_idx) {
+                                    ch.plugin_state_hash = Some(short_hash(payload));
+                                    let is_wrapper = ch
+                                        .plugin_name
+                                        .as_deref()
+                                        .is_some_and(|p| p.eq_ignore_ascii_case("Fruity Wrapper"));
+                                    if is_wrapper {
+                                        if let Some(vst_name) = parse_fruity_wrapper_name(payload) {
+                                            ch.wrapped_plugin_name = Some(vst_name);
+                                        }
+                                    } else {
+                                        // Native sample-based plugins (Slicex, DirectWave, FPC, ...) keep
+                                        // their sample paths inside the plugin state, not in event 196.
+                                        // Third-party VSTs are skipped on purpose: their state can reference
+                                        // huge sample libraries (Kontakt, etc.) that we must not sync.
+                                        for path in extract_embedded_audio_paths(payload) {
+                                            sample_set.insert(path);
+                                        }
+                                    }
+                                }
+                            }
+                            ParseContext::MixerInsert(_) => {
+                                pending_slot.state_hash = Some(short_hash(payload));
+                                let is_wrapper = pending_slot
                                     .plugin_name
                                     .as_deref()
                                     .is_some_and(|p| p.eq_ignore_ascii_case("Fruity Wrapper"));
                                 if is_wrapper {
                                     if let Some(vst_name) = parse_fruity_wrapper_name(payload) {
-                                        ch.wrapped_plugin_name = Some(vst_name);
-                                    }
-                                } else {
-                                    // Native sample-based plugins (Slicex, DirectWave, FPC, ...) keep
-                                    // their sample paths inside the plugin state, not in event 196.
-                                    // Third-party VSTs are skipped on purpose: their state can reference
-                                    // huge sample libraries (Kontakt, etc.) that we must not sync.
-                                    for path in extract_embedded_audio_paths(payload) {
-                                        sample_set.insert(path);
+                                        pending_slot.wrapped_plugin_name = Some(vst_name);
                                     }
                                 }
                             }
+                            ParseContext::Project => {}
                         }
-                        ParseContext::MixerInsert(_) => {
-                            pending_slot.state_hash = Some(short_hash(payload));
-                            let is_wrapper = pending_slot
-                                .plugin_name
-                                .as_deref()
-                                .is_some_and(|p| p.eq_ignore_ascii_case("Fruity Wrapper"));
-                            if is_wrapper {
-                                if let Some(vst_name) = parse_fruity_wrapper_name(payload) {
-                                    pending_slot.wrapped_plugin_name = Some(vst_name);
-                                }
-                            }
-                        }
-                        ParseContext::Project => {}
-                    },
+                    }
                     DATA_PLAYLIST_ITEMS => {
                         let arr = arrangements.entry(current_arrangement).or_insert_with(|| {
                             ArrangementBuilder {
@@ -557,6 +563,7 @@ pub fn parse_flp_bytes(bytes: &[u8]) -> Result<ProjectManifest, FlpError> {
         .collect();
 
     manifest.samples = sample_set.into_iter().collect();
+    manifest.flint_instances = Some(flint_instances);
 
     Ok(manifest)
 }
@@ -643,6 +650,67 @@ pub fn rewrite_sample_paths(
     // Preserve anything FL Studio may have written after the data chunk.
     out.extend_from_slice(&bytes[end..]);
     Ok((out, rewritten))
+}
+
+/// FLint plugin instances saved in an `.flp` buffer (see [`FlintInstance`]).
+pub fn flint_instances(bytes: &[u8]) -> Result<Vec<FlintInstance>, FlpError> {
+    Ok(parse_flp_bytes(bytes)?.flint_instances.unwrap_or_default())
+}
+
+/// Find the FLint plugin's saved state in one plugin-state payload and add each instance to
+/// `out` (once per binding id). JUCE's `copyXmlToBinary` stores the state as plain XML text,
+/// so a byte search works whatever wrapper FL Studio puts around it.
+fn collect_flint_states(payload: &[u8], out: &mut Vec<FlintInstance>) {
+    const TAG: &[u8] = b"<FLintState";
+    let mut from = 0usize;
+    while let Some(rel) = find_bytes(&payload[from..], TAG) {
+        let start = from + rel;
+        from = start + TAG.len();
+        // The element is short; never read far past it.
+        let limit = (from + 1024).min(payload.len());
+        let Some(close) = payload[from..limit].iter().position(|&b| b == b'>') else {
+            continue;
+        };
+        let attrs = String::from_utf8_lossy(&payload[from..from + close]);
+        let binding_id = xml_attribute(&attrs, "bindingId").unwrap_or_default();
+        if !flint_core::is_valid_binding_id(&binding_id)
+            || out.iter().any(|i| i.binding_id == binding_id)
+        {
+            continue;
+        }
+        let role = match xml_attribute(&attrs, "role").as_deref() {
+            Some("track") => "track",
+            _ => "master",
+        };
+        out.push(FlintInstance {
+            binding_id,
+            role: role.to_string(),
+        });
+    }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Value of `name="..."` in an XML start tag's attribute text (values with entities or other
+/// quoting are not needed for FLint's own state).
+fn xml_attribute(attrs: &str, name: &str) -> Option<String> {
+    let mut rest = attrs;
+    while let Some(i) = rest.find(name) {
+        let before_ok = i == 0 || rest.as_bytes()[i - 1].is_ascii_whitespace();
+        let after = rest[i + name.len()..].trim_start();
+        if before_ok {
+            if let Some(v) = after.strip_prefix('=') {
+                let v = v.trim_start();
+                if let Some(v) = v.strip_prefix('"') {
+                    return v.find('"').map(|end| v[..end].to_string());
+                }
+            }
+        }
+        rest = &rest[i + name.len()..];
+    }
+    None
 }
 
 /// First 16 hex chars of the BLAKE3 hash - enough to detect changes, short enough to store.
@@ -1126,5 +1194,108 @@ mod tests {
 
         assert!((manifest.bpm - 132.5).abs() < 0.001);
         assert_eq!(manifest.mixer_inserts[0].fx_plugins, vec!["Fruity Delay 3"]);
+    }
+
+    /// A project with one mixer slot per entry, each hosting a plugin whose state is `xml`
+    /// wrapped the way JUCE's `copyXmlToBinary` writes it (`VC2!`, length, text, NUL).
+    fn build_flp_with_plugin_states(states: &[&str]) -> Vec<u8> {
+        let mut dt = Vec::new();
+        dt.push(TEXT_VERSION);
+        let ver = b"24.2.2.4597\0";
+        push_varint(&mut dt, ver.len());
+        dt.extend_from_slice(ver);
+        dt.push(DATA_INSERT_PARAMS);
+        push_varint(&mut dt, 12);
+        dt.extend_from_slice(&[0u8; 12]);
+        for (slot, xml) in states.iter().enumerate() {
+            push_utf16_event(&mut dt, TEXT_PLUGIN_NAME, "Fruity Wrapper");
+            let mut state = Vec::new();
+            state.extend_from_slice(b"VC2!");
+            state.extend_from_slice(&((xml.len() + 1) as u32).to_le_bytes());
+            state.extend_from_slice(xml.as_bytes());
+            state.push(0);
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&10u32.to_le_bytes()); // wrapper header
+            payload.extend_from_slice(&3u32.to_le_bytes()); // some state sub-chunk
+            payload.extend_from_slice(&(state.len() as u64).to_le_bytes());
+            payload.extend_from_slice(&state);
+            dt.push(DATA_PLUGIN_STATE);
+            push_varint(&mut dt, payload.len());
+            dt.extend_from_slice(&payload);
+            dt.push(WORD_SLOT_INDEX);
+            dt.extend_from_slice(&(slot as u16).to_le_bytes());
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"FLhd");
+        out.extend_from_slice(&6u32.to_le_bytes());
+        out.extend_from_slice(&0i16.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&96u16.to_le_bytes());
+        out.extend_from_slice(b"FLdt");
+        out.extend_from_slice(&(dt.len() as u32).to_le_bytes());
+        out.extend_from_slice(&dt);
+        out
+    }
+
+    fn flint_xml(id: &str, role: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\n<FLintState version=\"1\" bindingId=\"{id}\" role=\"{role}\"/>\n"
+        )
+    }
+
+    #[test]
+    fn finds_flint_instances_saved_in_the_project() {
+        let master = flint_xml("0123456789abcdef0123456789abcdef", "master");
+        let track = flint_xml("fedcba9876543210fedcba9876543210", "track");
+        // The same instance saved twice (e.g. component and controller state) counts once.
+        let bytes = build_flp_with_plugin_states(&[&master, &track, &master]);
+        let found = flint_instances(&bytes).unwrap();
+        assert_eq!(
+            found,
+            vec![
+                FlintInstance {
+                    binding_id: "0123456789abcdef0123456789abcdef".into(),
+                    role: "master".into()
+                },
+                FlintInstance {
+                    binding_id: "fedcba9876543210fedcba9876543210".into(),
+                    role: "track".into()
+                },
+            ]
+        );
+        assert_eq!(parse_flp_bytes(&bytes).unwrap().flint_saved(), Some(true));
+    }
+
+    #[test]
+    fn project_without_flint_reports_none_saved() {
+        let bytes = build_synthetic_flp(120_000, Some("Fruity Limiter"));
+        let manifest = parse_flp_bytes(&bytes).unwrap();
+        assert_eq!(manifest.flint_instances, Some(Vec::new()));
+        assert_eq!(manifest.flint_saved(), Some(false));
+        // Manifests stored by older daemons have no field: unknown, not "missing".
+        let mut old = serde_json::to_value(&manifest).unwrap();
+        old.as_object_mut().unwrap().remove("flint_instances");
+        let old: ProjectManifest = serde_json::from_value(old).unwrap();
+        assert_eq!(old.flint_saved(), None);
+    }
+
+    #[test]
+    fn invalid_flint_binding_ids_are_ignored() {
+        let bad = [
+            flint_xml("short", "master"),
+            flint_xml("../../etc/passwd/xxxxxxxx", "master"),
+            "<FLintState version=\"1\" role=\"master\"/>".to_string(),
+            "<FLintState bindingId=\"0123456789abcdef".to_string(), // no closing '>'
+        ];
+        let refs: Vec<&str> = bad.iter().map(String::as_str).collect();
+        let bytes = build_flp_with_plugin_states(&refs);
+        assert_eq!(flint_instances(&bytes).unwrap(), Vec::new());
+        // An unknown role falls back to master; the attribute name must match exactly.
+        let odd = "<FLintState xbindingId=\"aaaaaaaaaaaaaaaa\" bindingId=\"bbbbbbbbbbbbbbbb\" role=\"weird\"/>";
+        let bytes = build_flp_with_plugin_states(&[odd]);
+        let found = flint_instances(&bytes).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].binding_id, "bbbbbbbbbbbbbbbb");
+        assert_eq!(found[0].role, "master");
     }
 }
