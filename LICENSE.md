@@ -4,8 +4,8 @@ FLint is open source. Its two parts are under different licences:
 
 | Part | Folder | Licence | Why |
 |---|---|---|---|
-| **Plugin** (`FLint.vst3`, `FLint.component`) | [`plugin/`](plugin/) | **GNU AGPL v3 or later** — [`plugin/LICENSE`](plugin/LICENSE) | It is built with [JUCE](https://juce.com), used under JUCE's AGPLv3 option, which requires the plugin to be AGPL as well. |
-| **Daemon** (`flint-daemon`, all Rust crates) | [`daemon/`](daemon/) | **MIT** — [`daemon/LICENSE`](daemon/LICENSE) | It does not use JUCE. It is a separate program that the plugin talks to over a localhost HTTP API. |
+| **Plugin** (`FLint.vst3`, `FLint.component`) | [`plugin/`](plugin/) | **GNU AGPL v3 or later**: [`plugin/LICENSE`](plugin/LICENSE) | It is built with [JUCE](https://juce.com), used under JUCE's AGPLv3 option, which requires the plugin to be AGPL as well. |
+| **Daemon** (`flint-daemon`, all Rust crates) | [`daemon/`](daemon/) | **MIT**: [`daemon/LICENSE`](daemon/LICENSE) | It does not use JUCE. It is a separate program that the plugin talks to over a localhost HTTP API. |
 | Legacy V1 prototype | [`sidecar/`](sidecar/) | ISC (see `sidecar/package.json`) | Node.js prototype, to be archived. |
 
 What this means for you:

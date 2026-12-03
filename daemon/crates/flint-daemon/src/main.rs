@@ -16,7 +16,7 @@ use std::time::Duration;
 #[command(
     name = "flint-daemon",
     version,
-    about = "FLint — DAW-aware P2P collaboration daemon & FL Studio project analyzer"
+    about = "FLint: DAW-aware P2P collaboration daemon & FL Studio project analyzer"
 )]
 struct Cli {
     /// Override FLint local storage directory (defaults to OS app data directory)
@@ -216,7 +216,7 @@ enum SessionAction {
         #[arg(long)]
         json: bool,
     },
-    /// Download (and keep) the files of the newest — or all — snapshots
+    /// Download (and keep) the files of the newest (or all) snapshots
     Sync {
         session_id: String,
         /// Fetch every snapshot, not just the newest
@@ -287,7 +287,7 @@ async fn main() -> Result<()> {
         }) => cmd_seeder(data_dir, add_tickets, allow_write, prefetch_interval_secs).await,
         None => {
             println!(
-                "flint-daemon {} — run with --help for commands (inspect, diff, scan-plugins, check, profile, session, serve, logs, autostart, seeder).",
+                "flint-daemon {}: run with --help for commands (inspect, diff, scan-plugins, check, profile, session, serve, logs, autostart, seeder).",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(())
@@ -356,7 +356,7 @@ async fn run_session_action(node: &SyncNode, data_dir: &Path, action: SessionAct
                 println!("Session created: {}", created.meta.name);
                 println!("Session ID:      {}", created.session_id);
                 println!("Node ID:         {}", node.node_id());
-                println!("Invite Ticket (gives WRITE access — share only with collaborators):");
+                println!("Invite Ticket (gives WRITE access; share only with collaborators):");
                 println!("{}", created.invite_ticket);
                 println!();
                 println!(
@@ -459,7 +459,7 @@ async fn run_session_action(node: &SyncNode, data_dir: &Path, action: SessionAct
                         format!("{p} (this folder's .flint record)")
                     }
                     (ParentSource::Latest, Some(p)) => {
-                        format!("{p} (assumed newest — no .flint record in this folder)")
+                        format!("{p} (assumed newest: no .flint record in this folder)")
                     }
                 };
                 println!("Based on:        {parent_line}");
@@ -469,13 +469,13 @@ async fn run_session_action(node: &SyncNode, data_dir: &Path, action: SessionAct
                 );
                 if pushed.diverged_from_latest {
                     println!(
-                        "Note:            someone pushed {} after your base version — this push is a parallel branch.",
+                        "Note:            someone pushed {} after your base version, so this push is a parallel branch.",
                         pushed.latest_snapshot_id.as_deref().unwrap_or("?")
                     );
                 }
                 if !pushed.missing_samples.is_empty() {
                     println!(
-                        "⚠ {} sample(s) were NOT found on disk and are not included — collaborators will see them as missing:",
+                        "⚠ {} sample(s) were NOT found on disk and are not included; collaborators will see them as missing:",
                         pushed.missing_samples.len()
                     );
                     for s in &pushed.missing_samples {
@@ -519,7 +519,7 @@ async fn run_session_action(node: &SyncNode, data_dir: &Path, action: SessionAct
             } else {
                 println!("Pulled snapshot: {}", pulled.snapshot.id);
                 println!(
-                    "Author / Note:   {} — {}",
+                    "Author / Note:   {}: {}",
                     pulled.snapshot.author, pulled.snapshot.note
                 );
                 println!("FLP Path:        {}", pulled.flp_path.display());
@@ -565,7 +565,7 @@ async fn run_session_action(node: &SyncNode, data_dir: &Path, action: SessionAct
                         .map(|p| format!(" ← {p}"))
                         .unwrap_or_default();
                     println!(
-                        "  #{} [{}{}] by {} — {} (BPM {:.1})",
+                        "  #{} [{}{}] by {}: {} (BPM {:.1})",
                         idx + 1,
                         s.id,
                         parent,
@@ -666,7 +666,7 @@ async fn run_session_action(node: &SyncNode, data_dir: &Path, action: SessionAct
                 );
                 println!("New session ID:  {}", rotated.created.session_id);
                 println!("Entries copied:  {}", rotated.copied_entries);
-                println!("New invite ticket — send it ONLY to people who should keep access:");
+                println!("New invite ticket. Send it ONLY to people who should keep access:");
                 println!("{}", rotated.created.invite_ticket);
                 println!();
                 println!(

@@ -21,7 +21,7 @@ void FLintAudioProcessorEditor::PresenceStrip::paint (juce::Graphics& g)
     {
         g.setColour (palette::textMuted);
         g.setFont (juce::Font (juce::FontOptions (11.5f)));
-        g.drawText ("No collaborators yet — share your invite ticket", area, juce::Justification::centredLeft, true);
+        g.drawText ("No collaborators yet: share your invite ticket", area, juce::Justification::centredLeft, true);
         return;
     }
 
@@ -33,9 +33,8 @@ void FLintAudioProcessorEditor::PresenceStrip::paint (juce::Graphics& g)
     for (const auto& peer : peers)
     {
         auto name = peer.displayName.isNotEmpty() ? peer.displayName : peer.nodeId.substring (0, 8);
-        juce::String label = name + (peer.isSelf ? " (You)"
-                                                 : (peer.syncing ? " — Syncing"
-                                                                 : (peer.online ? " — Online" : " — Offline")));
+        juce::String label = peer.isSelf ? name + " (You)"
+                                         : name + text::dot + (peer.syncing ? "Syncing" : (peer.online ? "Online" : "Offline"));
         int textW = (int) std::ceil (juce::GlyphArrangement::getStringWidth (g.getCurrentFont(), label));
         int pillW = textW + 24;
         if (x + pillW > area.getRight())
@@ -269,13 +268,13 @@ void FLintAudioProcessorEditor::UnpushedBanner::paint (juce::Graphics& g)
     auto area = getLocalBounds().reduced (10, 6);
     g.setFont (juce::Font (juce::FontOptions (12.0f, juce::Font::bold)));
     g.setColour (palette::accent);
-    g.drawText ("Unpushed changes detected on disk — ready to Push:", area.removeFromTop (18), juce::Justification::centredLeft, true);
+    g.drawText ("Unpushed changes detected on disk, ready to Push:", area.removeFromTop (18), juce::Justification::centredLeft, true);
 
     g.setFont (juce::Font (juce::FontOptions (11.5f)));
     g.setColour (palette::textPrimary);
     int show = juce::jmin (3, lines.size());
     for (int i = 0; i < show; ++i)
-        g.drawText ("• " + lines[i], area.removeFromTop (16), juce::Justification::centredLeft, true);
+        g.drawText (text::bullet + " " + lines[i], area.removeFromTop (16), juce::Justification::centredLeft, true);
 }
 
 // =============================================================================
@@ -598,7 +597,7 @@ FLintAudioProcessorEditor::FLintAudioProcessorEditor (FLintAudioProcessor& p)
         sp->updateCaptureUiState();
         sp->resized();
         sp->setToast ("Preview recorded (" + juce::String (preview.durationSecs, 1) + "s, "
-                          + juce::String (preview.rmsDb, 1) + " dBFS) — click waveform to audition or Push to attach.",
+                          + juce::String (preview.rmsDb, 1) + " dBFS). Click the waveform to audition it, or Push to attach it.",
                       palette::online);
     });
 
@@ -1196,7 +1195,7 @@ void FLintAudioProcessorEditor::refreshSessionStateNow()
         if (! res.ok)
         {
             if (res.error.code == "session_not_found")
-                sp->setToast ("Bound session not found on this daemon — click Switch to rebind.", palette::warning);
+                sp->setToast ("Bound session not found on this daemon. Click Switch to rebind.", palette::warning);
             return;
         }
         sp->sessionState = std::move (res.value);
@@ -1599,7 +1598,7 @@ void FLintAudioProcessorEditor::updateCaptureUiState()
             styleDangerButton (recPreviewBtn);
             recPreviewBtn.setButtonText ("Cancel Arm");
             captureStatusLabel.setColour (juce::Label::textColourId, palette::warning);
-            captureStatusLabel.setText ("Armed — press Play in FL Studio (starts on next bar)", juce::dontSendNotification);
+            captureStatusLabel.setText ("Armed: press Play in FL Studio (starts on the next bar)", juce::dontSendNotification);
             break;
 
         case AudioCaptureEngine::State::Recording:
@@ -1799,7 +1798,7 @@ void FLintAudioProcessorEditor::paint (juce::Graphics& g)
     auto tr = audioProcessor.getTransportSnapshot();
     if (tr.hasValidPosition)
     {
-        juce::String trText = juce::String (tr.bpm, 1) + " BPM  •  Bar "
+        juce::String trText = juce::String (tr.bpm, 1) + " BPM" + text::spacedBullet + "Bar "
                               + juce::String (tr.bar) + "." + juce::String ((int) tr.beat);
         g.setFont (juce::Font (juce::FontOptions (11.5f)));
         g.setColour (tr.isPlaying ? palette::online : palette::textMuted);

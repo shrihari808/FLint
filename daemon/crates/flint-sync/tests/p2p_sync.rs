@@ -170,7 +170,7 @@ async fn two_peer_scenario(network: NetworkMode) {
     );
     assert_eq!(v1.snapshot.missing_samples.len(), 1);
 
-    // --- A pushes v2 (BPM only) — Kick.wav is deduplicated ------------------------------------
+    // --- A pushes v2 (BPM only) - Kick.wav is deduplicated ------------------------------------
     std::fs::write(&flp_a, build_test_flp(128_000, &samples)).unwrap();
     let v2 = node_a
         .push_project(&sid, &flp_a, push_opts("tempo", "Shri"))

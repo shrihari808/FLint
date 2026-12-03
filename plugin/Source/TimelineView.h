@@ -514,9 +514,9 @@ private:
 
             juce::String metaLine = shortId;
             if (data.snapshot.bpm > 0.0)
-                metaLine << "  •  " << juce::String (data.snapshot.bpm, 1) << " BPM";
+                metaLine << text::spacedBullet << juce::String (data.snapshot.bpm, 1) << " BPM";
             if (timeText.isNotEmpty())
-                metaLine << "  •  " << timeText;
+                metaLine << text::spacedBullet << timeText;
 
             g.setFont (juce::Font (juce::FontOptions (11.5f)));
             g.setColour (palette::textMuted);
@@ -539,7 +539,7 @@ private:
                 for (int i = 0; i < maxLines; ++i)
                 {
                     auto lineRow = area.removeFromTop (16);
-                    juce::String line = "• " + data.snapshot.diffSummary[i];
+                    juce::String line = text::bullet + " " + data.snapshot.diffSummary[i];
                     if (i == 3 && data.snapshot.diffSummary.size() > 4)
                         line << "  (+" << (data.snapshot.diffSummary.size() - 4) << " more)";
                     g.drawText (line, lineRow, juce::Justification::centredLeft, true);

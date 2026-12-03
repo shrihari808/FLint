@@ -159,7 +159,7 @@ pub fn default_plugin_dirs() -> Vec<PathBuf> {
 }
 
 /// Per-user plugin folders for this OS, plus any folders listed in the `FLINT_PLUGIN_DIRS`
-/// environment variable (`;`-separated on Windows, `:`-separated elsewhere) — use that for
+/// environment variable (`;`-separated on Windows, `:`-separated elsewhere) - use that for
 /// custom folders configured in FL Studio's *Manage plugins → Plugin search paths*.
 pub fn user_plugin_dirs() -> Vec<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -286,7 +286,7 @@ fn walk_plugin_dir(dir: &Path, depth: usize, found: &mut BTreeSet<String>) {
             .map(|e| e.to_ascii_lowercase());
 
         match ext.as_deref() {
-            // VST3 and AU components are often directory bundles — record and do NOT recurse inside them.
+            // VST3 and AU components are often directory bundles - record and do NOT recurse inside them.
             Some("vst3") | Some("clap") | Some("component") | Some("vst") => {
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                     let cleaned = clean_display_name(stem);
@@ -398,7 +398,7 @@ pub fn check_compatibility(
             }
             let key = normalize_plugin_key(fx);
             if !installed_keys.contains(&key) {
-                let loc = format!("Mixer {} — Slot {}", ins.name, slot_idx + 1);
+                let loc = format!("Mixer {}, Slot {}", ins.name, slot_idx + 1);
                 if seen_warning.insert((key, loc.clone())) {
                     missing.push(MissingPluginWarning {
                         plugin_name: fx.clone(),

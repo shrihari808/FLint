@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   lint:
-    name: Lint (rustfmt, clippy, version)
+    name: Lint (text, rustfmt, clippy, version)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,6 +29,8 @@ jobs:
           V="$(tr -d '\r\n' < VERSION)"
           CARGO_V="$(grep -m1 -E '^version = "' daemon/Cargo.toml | sed -E 's/^version = "(.*)"/\1/')"
           [ "$V" = "$CARGO_V" ] || { echo "::error::daemon/Cargo.toml version ($CARGO_V) != VERSION ($V)"; exit 1; }
+      - name: Text rules (no em dashes, ASCII-only plugin string literals)
+        run: python3 scripts/check_text.py
       - name: rustfmt
         working-directory: daemon
         run: cargo fmt --all --check

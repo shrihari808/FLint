@@ -1,4 +1,4 @@
-# FLint — Context Handover
+# FLint - Context Handover
 
 *Written 2026-12-01 at `main` = `54228aa`; updated the same day: **`v0.3.0-beta.1` is published** (https://github.com/shrihari808/FLint/releases/tag/v0.3.0-beta.1), `main` = `e7e8d08` (the tagged commit). Read this first, then [`FLint_Dev_Checklist.md`](FLint_Dev_Checklist.md) (what's done / left) and [`ARCHITECTURE.md`](ARCHITECTURE.md) (design, API contract in §5.4).*
 
@@ -55,7 +55,7 @@ daemon/crates/
                  (bindings.json, settings.json), watcher.rs (.flp save detection)
   flint-daemon/tests/server_api.rs  end-to-end HTTP/WS tests (two daemons, offline)
 plugin/Source/
-  DaemonClient.*   background HTTP/1.1 + WebSocket client (no Origin header — required)
+  DaemonClient.*   background HTTP/1.1 + WebSocket client (no Origin header - required)
   DaemonTypes.h    C++ mirrors of the API types; LocalBindingsStore (plugin_bindings.json cache)
   PluginProcessor.* transport atomics, binding ID in plugin state, registers bindings with daemon
   PluginEditor.*   UI; TimelineView.h; AudioCaptureEngine.*; AuditionPlayer.*
@@ -105,7 +105,7 @@ Run the daemon: `flint-daemon --data-dir <tmp> serve --local-only --port 0` (dat
 
 ## 7. Next steps (in order)
 
-0. ~~Ship the beta~~ — done: `v0.3.0-beta.1` published 2026-12-01 (dry run and release passed first time). Next is acting on test feedback: collect logs (plugin → Settings → Open Log Folder), fix, release `-beta.2`.
+0. ~~Ship the beta~~ - done: `v0.3.0-beta.1` published 2026-12-01 (dry run and release passed first time). Next is acting on test feedback: collect logs (plugin → Settings → Open Log Folder), fix, release `-beta.2`.
 1. **FL Studio verification** on the personal computer, from the installed beta: checklist 4.5 and 5.3, plus the binding check in §2 above. Also check the installers themselves (per-user install, start at login without a console window, uninstall keeps data) and the Settings "This Computer" card.
 2. **Real-project checks** (1.4): a fixture corpus of 5–10 real projects (two saved on a Mac), the "save twice, diff" noise check, fuzzing the parser.
 3. **Two-machine test** (2.5) on different networks, including presence and a Windows ↔ Mac session.

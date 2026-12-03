@@ -64,7 +64,7 @@ def main() -> int:
     out.append(f"Rust crates in flint-daemon ({len(crates)})")
     out.append("-" * 40)
     for p in crates:
-        out.append(f"{p['name']} {p['version']}  —  {p.get('license') or p.get('license_file') or 'see below'}")
+        out.append(f"{p['name']} {p['version']}  -  {p.get('license') or p.get('license_file') or 'see below'}")
     out.append("")
 
     # Each distinct licence / notice text once, followed by the crates that ship it.

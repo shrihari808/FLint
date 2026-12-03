@@ -1,6 +1,6 @@
 # FLint
 
-**Peer-to-peer collaboration for FL Studio.** Push and pull versions of a project with your collaborators, see what changed musically ("BPM 124 → 128, added Serum on Ch 6, edited 'Chorus' +14 notes"), get warned when a collaborator is missing a plugin, and audition each version's audio preview — all from a plugin inside FL Studio, with no account and no central server.
+**Peer-to-peer collaboration for FL Studio.** Push and pull versions of a project with your collaborators, see what changed musically ("BPM 124 → 128, added Serum on Ch 6, edited 'Chorus' +14 notes"), get warned when a collaborator is missing a plugin, and audition each version's audio preview - all from a plugin inside FL Studio, with no account and no central server.
 
 Works on **Windows and macOS** (Apple Silicon and Intel), and Windows and Mac users can collaborate in the same session.
 
@@ -17,14 +17,14 @@ Then in FL Studio: **Options → Manage plugins → Find plugins**, and add **FL
 
 ## First session
 
-1. In FLint, set your display name, choose your project's `.flp`, and click **Create Session**. The invite ticket is copied to your clipboard — send it to your collaborator (it grants write access, so only to them).
+1. In FLint, set your display name, choose your project's `.flp`, and click **Create Session**. The invite ticket is copied to your clipboard - send it to your collaborator (it grants write access, so only to them).
 2. Your collaborator clicks **Join Session** and pastes the ticket.
 3. Work as usual. Each time you save (Ctrl/Cmd+S), FLint shows the musical changes since your last push. Add a note and click **Push**. Optionally record a bar-synced preview first.
 4. Your collaborator sees the new version appear, can play its preview, and **Pull**s it into a fresh folder (their own work is never overwritten). Samples come along and the pulled project points at them, so it opens without a "missing samples" dialog.
 
 If you both push from the same version, FLint keeps both as parallel branches; pick which one continues with **Continue from here**.
 
-**Offline collaborators:** versions sync whenever both of you are online. To sync while the other person is offline, run an always-on **seeder** (any Linux/Windows/Mac machine, e.g. a $4 VPS or a Raspberry Pi) — see `README-seeder.md` in the Linux download.
+**Offline collaborators:** versions sync whenever both of you are online. To sync while the other person is offline, run an always-on **seeder** (any Linux/Windows/Mac machine, e.g. a $4 VPS or a Raspberry Pi) - see `README-seeder.md` in the Linux download.
 
 ## How it works
 
@@ -35,7 +35,7 @@ FLint has two parts:
 
 Details: [ARCHITECTURE.md](ARCHITECTURE.md) (design, data model, the daemon's localhost API, security model) and [FLint_Dev_Checklist.md](FLint_Dev_Checklist.md) (status and roadmap).
 
-**Privacy and security, in short:** nothing goes through a FLint server. Invite tickets grant access — share them only with collaborators; use **Rotate session** to remove someone. A seeder can read the sessions it stores (encryption at rest isn't implemented yet). See ARCHITECTURE §7.
+**Privacy and security, in short:** nothing goes through a FLint server. Invite tickets grant access - share them only with collaborators; use **Rotate session** to remove someone. A seeder can read the sessions it stores (encryption at rest isn't implemented yet). See ARCHITECTURE §7.
 
 ## Building from source
 

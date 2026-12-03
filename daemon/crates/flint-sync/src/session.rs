@@ -1544,7 +1544,7 @@ fn write_workspace_record(
     Ok(())
 }
 
-/// `dir`, or `dir-2`, `dir-3`, ... — the first one that does not exist yet.
+/// `dir`, or `dir-2`, `dir-3`, ... - the first one that does not exist yet.
 fn unique_dir(dir: &Path) -> PathBuf {
     if !dir.exists() {
         return dir.to_path_buf();
@@ -1610,7 +1610,7 @@ fn diff_against_parent(
         Some(pid) => match existing.iter().find(|s| s.id == pid) {
             Some(parent) => flint_flp::diff_manifests(&parent.manifest, manifest).summary_lines,
             None => vec![format!(
-                "Based on snapshot {pid}, which has not synced to this machine yet — diff unavailable"
+                "Based on snapshot {pid}, which has not synced to this machine yet, so no diff is available"
             )],
         },
     }

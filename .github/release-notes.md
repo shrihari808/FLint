@@ -1,4 +1,4 @@
-FLint __VERSION__ — peer-to-peer collaboration for FL Studio (Windows and macOS).
+FLint __VERSION__: peer-to-peer collaboration for FL Studio (Windows and macOS).
 
 > **This is a beta.** It has passed automated tests on Windows and macOS but has had little testing inside FL Studio yet. Please report anything that goes wrong (with the daemon log: FLint plugin → Settings → **Open Log Folder**) at https://github.com/__REPO__/issues.
 
@@ -6,11 +6,11 @@ FLint __VERSION__ — peer-to-peer collaboration for FL Studio (Windows and macO
 
 Close FL Studio first.
 
-**Windows** — download `FLint-__VERSION__-windows-x64-setup.exe` and run it. No administrator rights are needed.
+**Windows**: download `FLint-__VERSION__-windows-x64-setup.exe` and run it. No administrator rights are needed.
 - Windows SmartScreen may say *"Windows protected your PC"* because this beta isn't code-signed yet: click **More info → Run anyway**.
 - Installs the plugin to `%LOCALAPPDATA%\Programs\Common\VST3\FLint.vst3` and the FLint daemon to `%LOCALAPPDATA%\Programs\FLint`.
 
-**macOS** (Apple Silicon and Intel, macOS 11+) — download `FLint-__VERSION__-macos-universal.zip`, unzip it, then **right-click `Install FLint.command` → Open → Open** (a plain double-click is blocked because this beta isn't notarized yet).
+**macOS** (Apple Silicon and Intel, macOS 11+) - download `FLint-__VERSION__-macos-universal.zip`, unzip it, then **right-click `Install FLint.command` → Open → Open** (a plain double-click is blocked because this beta isn't notarized yet).
 - Installs the VST3 and the Audio Unit into `~/Library/Audio/Plug-Ins/` and the daemon into `~/Library/Application Support/dev.FLint.FLint/bin`. No administrator password needed.
 
 **Then, in FL Studio:** Options → Manage plugins → **Find plugins**, and add **FLint** to a mixer insert (the Master insert for previews).

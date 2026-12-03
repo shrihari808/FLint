@@ -8,9 +8,9 @@ use std::path::Path;
 /// every later item look "changed".
 ///
 /// Matching runs in passes, each only over items not matched yet:
-/// 1. `identity` key (e.g. name + plugin + sample) — the item is unchanged but may have moved.
-/// 2. `name` key, only when that name is unique on both sides — the item was edited in place.
-/// 3. Same index — fallback for unnamed / duplicate-named items.
+/// 1. `identity` key (e.g. name + plugin + sample) - the item is unchanged but may have moved.
+/// 2. `name` key, only when that name is unique on both sides - the item was edited in place.
+/// 3. Same index - fallback for unnamed / duplicate-named items.
 ///
 /// Returns `(old, new)` pairs; `(Some, None)` = removed, `(None, Some)` = added.
 fn pair_items<'a, T>(

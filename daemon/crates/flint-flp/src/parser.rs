@@ -13,7 +13,7 @@ const WORD_NEW_CHAN: u8 = 64;
 const WORD_NEW_PAT: u8 = 65;
 const WORD_COARSE_TEMPO: u8 = 66;
 const WORD_SLOT_INDEX: u8 = 98;
-/// `ArrangementID.New` (WORD + 35) in PyFLP — starts a new playlist arrangement (FL 12.9+).
+/// `ArrangementID.New` (WORD + 35) in PyFLP - starts a new playlist arrangement (FL 12.9+).
 const WORD_NEW_ARRANGEMENT: u8 = 99;
 
 const DWORD_FINE_TEMPO: u8 = 156;
@@ -29,7 +29,7 @@ const TEXT_INSERT_NAME: u8 = 204;
 
 const DATA_PLUGIN_STATE: u8 = 213;
 const DATA_PATTERN_NOTES: u8 = 224;
-/// `ArrangementID.Playlist` (DATA + 25) in PyFLP — packed playlist clip records.
+/// `ArrangementID.Playlist` (DATA + 25) in PyFLP - packed playlist clip records.
 const DATA_PLAYLIST_ITEMS: u8 = 233;
 const DATA_INSERT_PARAMS: u8 = 236;
 /// `ArrangementID.Name` (TEXT + 49) in PyFLP.
@@ -645,7 +645,7 @@ pub fn rewrite_sample_paths(
     Ok((out, rewritten))
 }
 
-/// First 16 hex chars of the BLAKE3 hash — enough to detect changes, short enough to store.
+/// First 16 hex chars of the BLAKE3 hash - enough to detect changes, short enough to store.
 fn short_hash(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex()[..16].to_string()
 }

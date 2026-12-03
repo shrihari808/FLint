@@ -1,4 +1,4 @@
-# FLint — Architecture Specification (v2 / Direction C)
+# FLint - Architecture Specification (v2 / Direction C)
 
 > **DAW-Aware, Local-First, Pure-P2P Collaboration for FL Studio**  
 > Combining `.flp` project intelligence (semantic musical diffs, missing-plugin detection, deduplicated sync) with VST3 superpowers inside the DAW (bar-synced audio previews, bar-locked comments, and drag-and-drop stem/MIDI sharing).
@@ -11,23 +11,23 @@ Generic sync tools (Syncthing, Google Drive, Dropbox) treat DAW projects as opaq
 
 FLint splits collaboration cleanly across **two collaborating components**, so each does only what it is uniquely good at:
 
-1. **A Persistent Local Rust Daemon (`flint-daemon`)** — handles `.flp` parsing, musical diffing, installed-VST scanning, file watching, content-addressed deduplication, and pure-P2P replication.
-2. **A Lightweight Plugin (`FLint.vst3`, plus `FLint.component` (AU) on macOS)** — lives inside FL Studio's audio engine to capture bar-synced audio previews & stems, read live playhead/BPM transport info (`AudioPlayHead`), host bar-locked mix comments, and drag-and-drop shared stems/MIDI straight onto FL Studio's Playlist or Channel Rack.
+1. **A Persistent Local Rust Daemon (`flint-daemon`)**: handles `.flp` parsing, musical diffing, installed-VST scanning, file watching, content-addressed deduplication, and pure-P2P replication.
+2. **A Lightweight Plugin (`FLint.vst3`, plus `FLint.component` (AU) on macOS)**: lives inside FL Studio's audio engine to capture bar-synced audio previews & stems, read live playhead/BPM transport info (`AudioPlayHead`), host bar-locked mix comments, and drag-and-drop shared stems/MIDI straight onto FL Studio's Playlist or Channel Rack.
 
 ### The Signature Workflow Loop
 1. Producer A edits their FL Studio project and saves (`Ctrl+S`).
 2. `flint-daemon` parses the `.flp`, computes a **semantic musical diff** (e.g., *"BPM 128→132, added Serum on Ch 6, edited 'Chorus Chords' (+14 notes)"*), hashes only newly added audio files, and checks against Producer B's advertised VST inventory.
 3. FLint warns inside the VST3: *"Alex doesn't have RC-20 on Mixer Insert 5."*
 4. Producer A clicks **Capture Stem** in the VST3 (bar-synced automatically to the loop region) and hits **Push**. FLint attaches both a master audio preview and the bounced stem.
-5. Producer B opens FLint, auditions v3 vs v4 directly from the waveform preview, reads bar-locked notes (*"Bar 33.1 — snare feels slightly late"*), and **drags the RC-20 stem straight from the FLint VST3 window onto their Playlist**.
+5. Producer B opens FLint, auditions v3 vs v4 directly from the waveform preview, reads bar-locked notes (*"Bar 33.1 - snare feels slightly late"*), and **drags the RC-20 stem straight from the FLint VST3 window onto their Playlist**.
 
 ---
 
 ## 2. Key Technical Decision: Why `iroh` Replaces Hyperswarm in Rust
 
-The original V1 prototype (`sidecar/`) used Node.js + Holepunch (`hypercore` / `hyperswarm` / `corestore`). Moving the daemon to **Rust** gives us a single native binary, zero Node/`pkg` native-addon headaches, and fast binary `.flp` parsing — however, **Hyperswarm and Autobase have no production-ready Rust implementation**.
+The original V1 prototype (`sidecar/`) used Node.js + Holepunch (`hypercore` / `hyperswarm` / `corestore`). Moving the daemon to **Rust** gives us a single native binary, zero Node/`pkg` native-addon headaches, and fast binary `.flp` parsing - however, **Hyperswarm and Autobase have no production-ready Rust implementation**.
 
-Instead, FLint v2 uses **[Iroh](https://iroh.computer/) (v1.x)** — a modern, production-grade Rust P2P stack built on QUIC by n0-computer that preserves the exact same pure-P2P, zero-central-database philosophy while solving every V1 limitation natively:
+Instead, FLint v2 uses **[Iroh](https://iroh.computer/) (v1.x)**: a modern, production-grade Rust P2P stack built on QUIC by n0-computer that preserves the exact same pure-P2P, zero-central-database philosophy while solving every V1 limitation natively:
 
 | Requirement | V1 (Node + Hypercore) | V2 (Rust + Iroh) |
 |---|---|---|
@@ -35,7 +35,7 @@ Instead, FLint v2 uses **[Iroh](https://iroh.computer/) (v1.x)** — a modern, p
 | **Multi-writer history** | Broken (Hypercore is single-writer; required Autobase) | `iroh-docs` (multi-writer eventually-consistent document store out of the box) |
 | **Deduplicated audio/project sync** | Broken (base64 full `.zip` in JSON) | `iroh-blobs` (BLAKE3 content-addressed verified streaming; only new/changed files transfer) |
 | **Live peer presence & signals** | Polling CLI every 10s (froze UI) | `iroh-gossip` (lightweight P2P pub-sub for live online/offline status & live notifications) |
-| **True offline async P2P** | Impossible when peers aren't online together | Optional **`flint-daemon --seeder`** mode — any self-hosted VPS, Raspberry Pi, or always-on home PC can join a session with a **read-only** ticket as an always-on peer. It is *not* blind: it stores and can read everything (see §6) |
+| **True offline async P2P** | Impossible when peers aren't online together | Optional **`flint-daemon --seeder`** mode - any self-hosted VPS, Raspberry Pi, or always-on home PC can join a session with a **read-only** ticket as an always-on peer. It is *not* blind: it stores and can read everything (see §6) |
 
 ---
 
@@ -90,7 +90,7 @@ FLint ships for **Windows and macOS** (Apple Silicon and Intel), the two platfor
 | Log files (`flint-daemon logs`) | `<data folder>\logs\` | `~/Library/Logs/FLint/` |
 
 ### Core Architectural Rules (Eliminating All V1 Pitfalls)
-1. **No Subprocess Spawning:** `flint-daemon` runs as a persistent background service (auto-started on login or launched once if not running). `FLint.vst3` communicates over `http://127.0.0.1:<port>` and `ws://127.0.0.1:<port>/events` on a background network thread — **never blocking JUCE's audio thread or message thread**.
+1. **No Subprocess Spawning:** `flint-daemon` runs as a persistent background service (auto-started on login or launched once if not running). `FLint.vst3` communicates over `http://127.0.0.1:<port>` and `ws://127.0.0.1:<port>/events` on a background network thread - **never blocking JUCE's audio thread or message thread**.
 2. **Content-Addressed Storage, Never Zipped Blobs:** Projects are unpacked/read directly from FL Studio project folders (or extracted once if opened from a `.zip`). Every `.flp`, audio sample, preview clip, and stem is hashed with **BLAKE3** into `iroh-blobs`. Changing 1 MIDI note syncs only the ~500 KB `.flp` + metadata.
 3. **Separate Metadata from Heavy Blobs:** Version logs, diffs, comments, and crate entries live in `iroh-docs` as tiny JSON records referencing BLAKE3 blob hashes. Reading full version history is instant and uses kilobytes of RAM.
 4. **Session Binding Persisted in the DAW Project:** `FLintAudioProcessor::getStateInformation` / `setStateInformation` saves the `session_id` (and project path hint) inside the `.flp`, so reopening a project automatically reconnects to the right FLint session.
@@ -119,14 +119,14 @@ FLint/
 │       ├── PluginEditor.*     ← Main tabbed UI (Timeline, Crate, Plugins, Settings)
 │       ├── DaemonClient.*     ← Async HTTP/WebSocket client talking to 127.0.0.1
 │       └── UI/                ← Waveform view, Version list, Comments panel, Drag-out Crate
-└── sidecar/                   ← (Legacy Node.js V1 prototype — archive/remove once Phase 2 works)
+└── sidecar/                   ← (Legacy Node.js V1 prototype - archive/remove once Phase 2 works)
 ```
 
 ---
 
 ## 5. Deep Dive Into Subsystems
 
-### 5.1 `flint-flp` — FL Studio `.flp` Binary Parser & Musical Diff Engine
+### 5.1 `flint-flp`: FL Studio `.flp` Binary Parser & Musical Diff Engine
 FL Studio's `.flp` format consists of two chunks:
 - **`FLhd` (Header):** 6-byte payload containing format version, channel count, and PPQ (pulses per quarter note).
 - **`FLdt` (Data):** A Type-Length-Value (TLV) event stream partitioned by event ID byte:
@@ -157,7 +157,7 @@ Produces human-readable structured changes automatically on every push:
   - Missing third-party VSTs (with exact Channel or Mixer Insert number so you know which track to stem-capture!)
   - FL Studio version mismatches (e.g., saving in FL 2024.2 while a peer is on FL 2024.1)
 
-### 5.3 `flint-sync` — Data Model on `iroh-docs` + `iroh-blobs`
+### 5.3 `flint-sync`: Data Model on `iroh-docs` + `iroh-blobs`
 Every FLint collaboration session corresponds to one `iroh-docs` namespace (shared via an invite ticket string, e.g. `flint1...`).
 
 **Keys stored inside the session's `iroh-docs` namespace:**
@@ -214,7 +214,7 @@ Every FLint collaboration session corresponds to one `iroh-docs` namespace (shar
   ```
 
 **Why this data model works cleanly for multi-writer P2P:**
-- Every snapshot, comment, and crate item has a unique `(timestamp_ulid, author_id)` key — **concurrent pushes from two collaborators never overwrite each other**. Both snapshots appear in the timeline as parallel branches with `parent_ids` preserved.
+- Every snapshot, comment, and crate item has a unique `(timestamp_ulid, author_id)` key - **concurrent pushes from two collaborators never overwrite each other**. Both snapshots appear in the timeline as parallel branches with `parent_ids` preserved.
 - Because `assets` maps relative paths to BLAKE3 hashes, `iroh-blobs` automatically skips downloading any sample you already have locally.
 
 ### 5.4 Localhost IPC Contract (`flint-daemon` ↔ `FLint.vst3`)
@@ -310,7 +310,7 @@ The usual client loop: connect the WebSocket first, then `GET` the state, then r
 **Daemon files.** In the data folder: `daemon.json` (discovery), `daemon.lock` (held by the running daemon; `serve`, `seeder` and `session` commands refuse to start while another process holds it), `bindings.json`, `settings.json`, `profile.json`, and the P2P stores.
 
 ### 5.5 VST3 Audio Engine Design (`FLint.vst3`)
-- **Zero-latency transparent passthrough** in `processBlock()` — FLint never colors your mix.
+- **Zero-latency transparent passthrough** in `processBlock()`: FLint never colors your mix.
 - **Lock-free Ring Buffer (`juce::AbstractFifo`):** When Capture Mode is armed (either for a version preview on Master or a stem capture on a mixer insert), `processBlock()` copies float samples into a lock-free FIFO while tracking `AudioPlayHead::PositionInfo` (BPM, PPQ position, bar/beat start, playing state).
 - A dedicated **background writer thread** drains the FIFO to a temporary `.wav` (or lossless `.flac`) file, computes waveform peaks, and POSTs it to `flint-daemon`. **Zero allocations, zero disk I/O, and zero locks ever happen on the audio thread.**
 - **Drag-and-Drop to Playlist:** Clicking and dragging any item in the **Shared Crate** calls `juce::DragAndDropContainer::performExternalDragDropOfFiles({ localFilePath }, false)` so the producer can drop stems, vocals, MIDI clips, or `.fst` presets straight onto FL Studio's Playlist or Channel Rack.
@@ -326,13 +326,13 @@ To keep FLint 100% pure P2P while still supporting true offline async collaborat
   flint-daemon --data-dir /var/lib/flint-seeder seeder --add <read-only ticket>
   ```
 - You (or a team/studio) can run this single Rust binary on a \$4/mo VPS, Raspberry Pi, or home NAS.
-- It joins the session's `iroh-docs` namespace, downloads every snapshot's files on a loop (`--prefetch-interval-secs`, default 60), and serves them over QUIC whenever any collaborator comes online — no custom cloud backend or SaaS lock-in required.
+- It joins the session's `iroh-docs` namespace, downloads every snapshot's files on a loop (`--prefetch-interval-secs`, default 60), and serves them over QUIC whenever any collaborator comes online - no custom cloud backend or SaaS lock-in required.
 - Write tickets are downgraded to read-only before being used or saved unless `--allow-write` is passed, so a compromised seeder cannot rewrite session history.
 
 ## 7. Security Model (what FLint does and does not protect)
 
 - **Invite tickets.** A write ticket lets the holder add snapshots, comments, and crate items forever. A read-only ticket (`session share --read-only`) lets them sync and download only. Tickets also contain your IP addresses unless you use `--hide-ip`.
-- **The session ID is a read key.** In iroh-docs the namespace ID is the read capability: anyone who has it and can reach a peer can sync the session. Treat it like a ticket. This matters for Phase 4, which plans to save the session ID inside the `.flp` — sharing that `.flp` outside the group would share read access.
+- **The session ID is a read key.** In iroh-docs the namespace ID is the read capability: anyone who has it and can reach a peer can sync the session. Treat it like a ticket. This matters for Phase 4, which plans to save the session ID inside the `.flp`: sharing that `.flp` outside the group would share read access.
 - **No revocation.** iroh-docs cannot revoke a ticket. `session rotate` copies the history into a new namespace and stops syncing the old one; send the new ticket only to the people who should keep access. Removed people keep everything they had before the rotation.
 - **Seeders are not blind.** Files and metadata are stored unencrypted, so whoever runs a seeder can read the project. Making seeders blind needs client-side encryption with a session key that is never given to the seeder (not implemented).
 - **Blob serving.** `iroh-blobs` serves any stored file to any peer that asks for its BLAKE3 hash. Hashes are only learned by reading the session, so this is fine for trusted groups, but it is another reason to keep session IDs private.

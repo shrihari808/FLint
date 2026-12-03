@@ -91,6 +91,12 @@ target_compile_definitions(FLint
         FLINT_VERSION_STRING="${FLINT_VERSION_FULL}"
 )
 
+# Read and store the sources as UTF-8 on MSVC (otherwise the system code page is used). This
+# is hygiene only: string literals must stay ASCII anyway (scripts/check_text.py, CI).
+if(MSVC)
+    target_compile_options(FLint PRIVATE /utf-8)
+endif()
+
 target_link_libraries(FLint
     PRIVATE
         juce::juce_audio_utils

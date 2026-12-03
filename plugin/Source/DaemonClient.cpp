@@ -451,7 +451,7 @@ void DaemonClient::runEventLoop()
             setConnectionState (ConnectionState::VersionMismatch,
                                 "Daemon API v" + juce::String (info.apiVersion)
                                     + " != plugin v" + juce::String (kExpectedApiVersion)
-                                    + " — Please update FLint");
+                                    + ". Please update FLint.");
             eventThread.wait (5000);
             continue;
         }
@@ -491,7 +491,7 @@ void DaemonClient::runEventLoop()
             setConnectionState (ConnectionState::VersionMismatch,
                                 "Daemon API v" + juce::String (health.apiVersion)
                                     + " != plugin v" + juce::String (kExpectedApiVersion)
-                                    + " — Please update FLint");
+                                    + ". Please update FLint.");
             eventThread.wait (5000);
             continue;
         }
@@ -511,7 +511,7 @@ void DaemonClient::runEventLoop()
 
         if (! eventThread.threadShouldExit())
         {
-            setConnectionState (ConnectionState::Disconnected, "Daemon connection lost — reconnecting...");
+            setConnectionState (ConnectionState::Disconnected, "Daemon connection lost, reconnecting...");
             eventThread.wait (backoffMs);
             backoffMs = juce::jmin (backoffMs * 2, 8000);
         }
