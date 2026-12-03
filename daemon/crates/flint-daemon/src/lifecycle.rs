@@ -174,8 +174,9 @@ impl Autostart {
     }
 }
 
-/// What to run at login: `flintd` (no console window on Windows) when it sits next to `exe`
-/// or `exe` is `flintd`, else `exe serve`.
+/// What to run at login: `exe serve`, or on Windows `flintd.exe` (same server, no console
+/// window) when it sits next to `exe` or `exe` is `flintd`. macOS and Linux ship `flint-daemon`
+/// alone since beta.2; a `flintd` left next to it by beta.1 is ignored there.
 pub fn login_command(exe: &Path) -> Vec<String> {
     let is_background = exe
         .file_stem()
@@ -183,9 +184,11 @@ pub fn login_command(exe: &Path) -> Vec<String> {
     if is_background {
         return vec![exe.to_string_lossy().to_string()];
     }
-    let sibling = exe.with_file_name(format!("{BACKGROUND_EXE}{}", std::env::consts::EXE_SUFFIX));
-    if sibling.is_file() {
-        return vec![sibling.to_string_lossy().to_string()];
+    if cfg!(windows) {
+        let sibling = exe.with_file_name(format!("{BACKGROUND_EXE}.exe"));
+        if sibling.is_file() {
+            return vec![sibling.to_string_lossy().to_string()];
+        }
     }
     vec![exe.to_string_lossy().to_string(), "serve".to_string()]
 }
@@ -384,7 +387,15 @@ mod tests {
             vec![cli.to_string_lossy().to_string(), "serve".into()]
         );
         std::fs::write(&bg, b"").unwrap();
-        assert_eq!(login_command(&cli), vec![bg.to_string_lossy().to_string()]);
+        if cfg!(windows) {
+            assert_eq!(login_command(&cli), vec![bg.to_string_lossy().to_string()]);
+        } else {
+            // A beta.1 leftover flintd is not used on macOS / Linux.
+            assert_eq!(
+                login_command(&cli),
+                vec![cli.to_string_lossy().to_string(), "serve".into()]
+            );
+        }
         assert_eq!(login_command(&bg), vec![bg.to_string_lossy().to_string()]);
         assert!(same_command_line(
             r#""C:\Users\Ann\AppData\Local\Programs\FLint\flintd.exe""#,

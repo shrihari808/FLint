@@ -6,7 +6,7 @@
 #   workflow artifact, but publishes nothing.
 #
 # Downloads produced (see checklist 9.4):
-#   FLint-<v>-windows-x64-setup.exe        per-user installer: daemon + FLint.vst3 + start at login
+#   FLint-<v>-windows-x64-setup.exe        installer (admin): daemon + FLint.vst3 + start at login
 #   FLint-<v>-macos-universal.zip          FLint.vst3 + FLint.component + daemon + Install/Uninstall scripts
 #   flint-daemon-<v>-windows-x64.zip       daemon only (CLI / seeder)
 #   flint-daemon-<v>-macos-universal.tar.gz
@@ -92,16 +92,17 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
           for t in aarch64-apple-darwin x86_64-apple-darwin; do
-            cargo build --release --locked -p flint-daemon --bins --target "$t"
+            cargo build --release --locked -p flint-daemon --bin flint-daemon --target "$t"
           done
           mkdir -p ../dist
-          for b in flint-daemon flintd; do
+          # flintd only exists to hide the Windows console window: macOS ships flint-daemon alone.
+          for b in flint-daemon; do
             lipo -create -output "../dist/$b" \
               "target/aarch64-apple-darwin/release/$b" "target/x86_64-apple-darwin/release/$b"
             codesign --force --sign - "../dist/$b"   # ad-hoc: required to run on Apple Silicon
             lipo -info "../dist/$b"
           done
-          tar -czf ../daemon-macos.tgz -C ../dist flint-daemon flintd
+          tar -czf ../daemon-macos.tgz -C ../dist flint-daemon
       - uses: actions/upload-artifact@v4
         with: { name: daemon-macos, path: daemon-macos.tgz }
 
@@ -122,10 +123,10 @@ jobs:
       - name: Build and package
         run: |
           V="${{ needs.version.outputs.version }}"
-          (cd daemon && cargo build --release --locked -p flint-daemon --bins)
+          (cd daemon && cargo build --release --locked -p flint-daemon --bin flint-daemon)
           D="flint-daemon-$V-linux-${{ matrix.arch }}"
           mkdir -p "$D"
-          cp daemon/target/release/flint-daemon daemon/target/release/flintd "$D/"
+          cp daemon/target/release/flint-daemon "$D/"
           cp LICENSE.md "$D/"
           cp daemon/LICENSE "$D/LICENSE-daemon-MIT.txt"
           cp installer/linux/README-seeder.md "$D/README.md"
@@ -269,14 +270,14 @@ jobs:
           tar -xzf daemon-macos.tgz -C "$P"
           tar -xzf plugin-macos.tgz -C "$P"
           cp "installer/macos/Install FLint.command" "installer/macos/Uninstall FLint.command" "$P/"
-          chmod +x "$P/Install FLint.command" "$P/Uninstall FLint.command" "$P/flint-daemon" "$P/flintd"
+          chmod +x "$P/Install FLint.command" "$P/Uninstall FLint.command" "$P/flint-daemon"
           cp README.md LICENSE.md THIRD_PARTY_NOTICES.txt "$P/"
           cp plugin/LICENSE "$P/LICENSE-plugin-AGPL-3.0.txt"
           cp daemon/LICENSE "$P/LICENSE-daemon-MIT.txt"
           ditto -c -k --sequesterRsrc --keepParent "$P" "dist/FLint-$V-macos-universal.zip"
           D="flint-daemon-$V-macos-universal"
           mkdir -p "$D"
-          cp "$P/flint-daemon" "$P/flintd" LICENSE.md "$D/"
+          cp "$P/flint-daemon" LICENSE.md "$D/"
           cp daemon/LICENSE "$D/LICENSE-daemon-MIT.txt"
           tar -czf "dist/$D.tar.gz" "$D"
           ls -la dist
