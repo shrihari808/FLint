@@ -15,7 +15,7 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-EM_DASH = "—"
+EM_DASH = chr(0x2014)  # written as a code point so this file passes its own check
 BINARY_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".icns", ".flp", ".wav", ".flac", ".zip"}
 # A C/C++ string literal; escapes are skipped so \" does not end it.
 STRING_LITERAL = re.compile(r'"(?:[^"\\\n]|\\.)*"')
