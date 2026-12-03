@@ -637,6 +637,76 @@ async fn two_daemons_push_pull_comment_over_http() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Beta.1 bug #7: a collaborator who joins (or renames themselves) must show up live, by name,
+/// without the plugin having to re-fetch the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn joining_peer_and_rename_reach_the_other_daemon_live() {
+    let base = temp_base("presence");
+    let a = start(&base.join("daemon_a"), false).await;
+    let b = start(&base.join("daemon_b"), false).await;
+    a.node().add_peer_addr(b.node().endpoint_addr());
+    b.node().add_peer_addr(a.node().endpoint_addr());
+    let ca = Client::new(&a);
+    let cb = Client::new(&b);
+    ca.send(
+        reqwest::Method::PUT,
+        "/profile",
+        json!({"display_name": "Alice"}),
+    )
+    .await;
+    cb.send(
+        reqwest::Method::PUT,
+        "/profile",
+        json!({"display_name": "Bob"}),
+    )
+    .await;
+    let mut events_a = ca.events().await;
+
+    let (_, created) = ca.post("/sessions", json!({"name": "Live"})).await;
+    let sid = created["session_id"].as_str().unwrap().to_string();
+    let ticket = created["invite_ticket"].as_str().unwrap().to_string();
+
+    let (status, joined) = cb.post("/sessions/join", json!({"ticket": ticket})).await;
+    assert_eq!(status, 200, "{joined}");
+    let join_job = cb.wait_job(joined["job_id"].as_str().unwrap(), 60).await;
+    assert_eq!(
+        join_job.status,
+        JobStatus::Succeeded,
+        "{:?}",
+        join_job.error
+    );
+
+    // A hears about Bob by name (his profile record arriving), not just as "Peer xxxxxxxx".
+    let bob = wait_event(&mut events_a, 30, "peer_presence for Bob", |e| {
+        e["type"] == "peer_presence"
+            && e["session_id"] == sid.as_str()
+            && e["display_name"] == "Bob"
+    })
+    .await;
+    let bob_node = bob["node_id"].as_str().unwrap().to_string();
+
+    // Bob renames himself: A is told live.
+    let (status, _) = cb
+        .send(
+            reqwest::Method::PUT,
+            "/profile",
+            json!({"display_name": "Bob2"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let renamed = wait_event(&mut events_a, 30, "peer_presence for Bob2", |e| {
+        e["type"] == "peer_presence"
+            && e["node_id"] == bob_node.as_str()
+            && e["display_name"] == "Bob2"
+    })
+    .await;
+    assert_eq!(renamed["session_id"], sid.as_str());
+
+    a.shutdown().await.expect("shutdown a");
+    b.shutdown().await.expect("shutdown b");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn bindings_watch_saves_and_settings_work() {
     let base = temp_base("bindings");

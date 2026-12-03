@@ -39,7 +39,8 @@ private:
 
     // Data refresh & actions
     void refreshAllFromDaemon();
-    void refreshSessionState();
+    void refreshSessionState();      // coalesced: runs refreshSessionStateNow() from the timer
+    void refreshSessionStateNow();
     void refreshProjectStatus();
     void showUnpushedChanges (const juce::StringArray& lines);
     void refreshSessionsList();
@@ -137,6 +138,8 @@ private:
     flint::ProfileInfo profile;
     std::vector<flint::SessionSummary> availableSessions;
     std::optional<flint::SessionState> sessionState;
+    bool sessionRefreshPending = false;
+    juce::uint32 sessionRefreshDueMs = 0;
 
     // Live unpushed diff (populated by flp_modified_on_disk WS events)
     juce::StringArray unpushedDiffLines;

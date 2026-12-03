@@ -732,6 +732,11 @@ FLintAudioProcessorEditor::~FLintAudioProcessorEditor()
 
 void FLintAudioProcessorEditor::timerCallback()
 {
+    // Run a coalesced session refresh once it is due (see refreshSessionState()).
+    if (sessionRefreshPending
+        && (int) (juce::Time::getMillisecondCounter() - sessionRefreshDueMs) >= 0)
+        refreshSessionStateNow();
+
     // Repaint compact top header bar for live BPM/bar display.
     repaint (0, 0, getWidth(), 44);
 
@@ -810,7 +815,11 @@ void FLintAudioProcessorEditor::daemonEventReceived (const DaemonEvent& event)
     switch (event.type)
     {
         case DaemonEvent::Type::PeerPresence:
-            if (mySessionId.isNotEmpty() && event.sessionId == mySessionId && sessionState.has_value())
+            if (mySessionId.isNotEmpty() && event.sessionId == mySessionId && ! sessionState.has_value())
+            {
+                refreshSessionState();
+            }
+            else if (mySessionId.isNotEmpty() && event.sessionId == mySessionId)
             {
                 bool found = false;
                 for (auto& p : sessionState->peers)
@@ -825,10 +834,11 @@ void FLintAudioProcessorEditor::daemonEventReceived (const DaemonEvent& event)
                         break;
                     }
                 }
+                // Show the change at once, then refresh the whole state: a new peer, or a peer
+                // whose profile changed, also changes the Compatibility tab.
                 if (found)
                     presenceStrip.setPeers (sessionState->peers);
-                else
-                    refreshSessionState();
+                refreshSessionState();
             }
             break;
 
@@ -1143,6 +1153,19 @@ void FLintAudioProcessorEditor::refreshProjectStatus()
 
 void FLintAudioProcessorEditor::refreshSessionState()
 {
+    // Many events ask for a refresh in a burst (a peer joining, a sync, path edits). Each refresh
+    // re-fetches the whole session and rebuilds every timeline card, so coalesce them: the timer
+    // runs the refresh once, shortly after the last request.
+    if (! sessionRefreshPending)
+    {
+        sessionRefreshPending = true;
+        sessionRefreshDueMs   = juce::Time::getMillisecondCounter() + 250;
+    }
+}
+
+void FLintAudioProcessorEditor::refreshSessionStateNow()
+{
+    sessionRefreshPending = false;
     auto binding = audioProcessor.getLocalBinding();
     if (! binding.has_value())
         return;
@@ -1150,9 +1173,13 @@ void FLintAudioProcessorEditor::refreshSessionState()
     refreshProjectStatus();
 
     audioProcessor.getDaemonClient().getSessionState (binding->sessionId,
-                                                      [sp = safeThis] (DaemonClient::Result<SessionState> res)
+                                                      [sp = safeThis, sid = binding->sessionId] (DaemonClient::Result<SessionState> res)
     {
         if (sp == nullptr)
+            return;
+        // Drop a reply that arrives after Switch / rebinding to another session.
+        auto current = sp->audioProcessor.getLocalBinding();
+        if (! current.has_value() || current->sessionId != sid)
             return;
         if (! res.ok)
         {

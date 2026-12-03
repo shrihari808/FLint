@@ -663,6 +663,29 @@ fn on_entry(state: &Arc<AppState>, session_id: &str, key: &str, remote: bool) {
     } else if key == "meta/session" && remote {
         // The session's name just arrived.
         state.emit(DaemonEvent::SessionsChanged);
+    } else if let Some(node_id) = key
+        .strip_prefix("peers/")
+        .and_then(|rest| rest.strip_suffix("/env"))
+    {
+        // A collaborator's profile (display name, installed plugins) arrived or changed. Their
+        // connection is usually reported before this record syncs, so without this event the
+        // plugin would not show them (or their new name) until it was reopened.
+        // The key is written by the remote peer: only accept a plain node id.
+        if node_id.is_empty() || !node_id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return;
+        }
+        let online = node_id == state.node.node_id()
+            || state
+                .presence
+                .lock()
+                .unwrap()
+                .get(&sid)
+                .is_some_and(|set| set.contains(node_id));
+        let st = state.clone();
+        let node_id = node_id.to_string();
+        spawn_task(state, async move {
+            st.emit_presence(&sid, &node_id, online).await;
+        });
     }
 }
 
