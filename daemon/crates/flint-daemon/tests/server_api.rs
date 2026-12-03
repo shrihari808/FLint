@@ -898,3 +898,272 @@ async fn bindings_watch_saves_and_settings_work() {
     assert_eq!(saved_settings["auto_prune_keep"], 3);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Add a saved FLint instance (its `<FLintState>` plugin data, as JUCE writes it) to a test `.flp`.
+fn with_flint_state(mut flp: Vec<u8>, binding_id: &str) -> Vec<u8> {
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\n<FLintState version=\"1\" bindingId=\"{binding_id}\" role=\"master\"/>"
+    );
+    let mut payload = b"VC2!".to_vec();
+    payload.extend_from_slice(&((xml.len() + 1) as u32).to_le_bytes());
+    payload.extend_from_slice(xml.as_bytes());
+    payload.push(0);
+    let mut event = vec![213u8];
+    let mut len = payload.len();
+    loop {
+        let mut b = (len & 0x7F) as u8;
+        len >>= 7;
+        if len > 0 {
+            b |= 0x80;
+        }
+        event.push(b);
+        if len == 0 {
+            break;
+        }
+    }
+    event.extend_from_slice(&payload);
+    // Header is FLhd + 4 + 6 bytes, then FLdt + u32 length + events.
+    let data_len = u32::from_le_bytes(flp[18..22].try_into().unwrap()) as usize;
+    flp.extend_from_slice(&event);
+    flp[18..22].copy_from_slice(&((data_len + event.len()) as u32).to_le_bytes());
+    flp
+}
+
+/// Fail if an event matching `pred` arrives within `millis`.
+async fn expect_no_event(ws: &mut Ws, millis: u64, what: &str, pred: impl Fn(&Value) -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(millis);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, ws.next()).await {
+            Ok(Some(Ok(Message::Text(text)))) => {
+                let event: Value = serde_json::from_str(&text).expect("event json");
+                assert!(!pred(&event), "unexpected {what}: {event}");
+            }
+            Ok(Some(Ok(_))) => {}
+            _ => return,
+        }
+    }
+}
+
+async fn push_and_wait(client: &Client, sid: &str, flp: &Path, note: &str) -> String {
+    let (status, accepted) = client
+        .post(
+            &format!("/sessions/{sid}/push"),
+            json!({"flp_path": flp, "note": note}),
+        )
+        .await;
+    assert_eq!(status, 200, "{accepted}");
+    let job = client
+        .wait_job(accepted["job_id"].as_str().unwrap(), 30)
+        .await;
+    assert_eq!(job.status, JobStatus::Succeeded, "{:?}", job.error);
+    let Some(JobOutput::Push(pushed)) = job.output else {
+        panic!("no push output")
+    };
+    pushed.snapshot.id
+}
+
+async fn pull_working_copy(client: &Client, sid: &str, body: Value) -> flint_core::api::PullResult {
+    let (status, accepted) = client.post(&format!("/sessions/{sid}/pull"), body).await;
+    assert_eq!(status, 200, "{accepted}");
+    let job = client
+        .wait_job(accepted["job_id"].as_str().unwrap(), 30)
+        .await;
+    assert_eq!(job.status, JobStatus::Succeeded, "{:?}", job.error);
+    let Some(JobOutput::Pull(pulled)) = job.output else {
+        panic!("no pull output")
+    };
+    pulled
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn working_copy_pull_replaces_the_project_in_place() {
+    let base = temp_base("working_copy");
+    let project = base.join("Song");
+    let samples = project.join("Samples");
+    std::fs::create_dir_all(&samples).unwrap();
+    std::fs::write(samples.join("Kick.wav"), b"RIFF_KICK").unwrap();
+    std::fs::write(samples.join("Snare.wav"), b"RIFF_SNARE").unwrap();
+    let flp = project.join("song.flp");
+    let kick = r"Samples\Kick.wav";
+    let snare = r"Samples\Snare.wav";
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut config = ServerConfig::new(base.join("daemon"));
+    config.port = Some(0);
+    config.network = NetworkMode::LocalOnly;
+    config.write_info_file = false;
+    config.scan_plugins = false;
+    config.watch_debounce = Duration::from_millis(200);
+    let server = server::start(config).await.expect("start server");
+    let client = Client::new(&server);
+    let mut events = client.events().await;
+
+    let (_, health) = client.get("/health").await;
+    assert!(health["features"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("working_copy_pull")));
+
+    let (_, created) = client.post("/sessions", json!({"name": "Song"})).await;
+    let sid = created["session_id"].as_str().unwrap().to_string();
+    let mine = "a1b2c3d4e5f6a7b8a1b2c3d4e5f6a7b8";
+    let theirs = "f0e1d2c3b4a5f6e7f0e1d2c3b4a5f6e7";
+
+    // v1 from this project, then v2 (new tempo, a snare, and a collaborator's FLint saved in it).
+    std::fs::write(&flp, build_test_flp(124_000, &[kick])).unwrap();
+    let (status, _) = client
+        .send(
+            reqwest::Method::PUT,
+            &format!("/bindings/{mine}"),
+            json!({"session_id": sid, "flp_path": flp}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let v1 = push_and_wait(&client, &sid, &flp, "v1").await;
+    std::fs::write(
+        &flp,
+        with_flint_state(build_test_flp(128_000, &[kick, snare]), theirs),
+    )
+    .unwrap();
+    let v2 = push_and_wait(&client, &sid, &flp, "v2").await;
+
+    // Unpushed work on disk, and a locally edited kick that must never be overwritten.
+    let unpushed = build_test_flp(130_000, &[kick]);
+    std::fs::write(&flp, &unpushed).unwrap();
+    std::fs::write(samples.join("Kick.wav"), b"RIFF_KICK_EDITED").unwrap();
+    wait_event(&mut events, 15, "the unpushed save", |e| {
+        e["type"] == "flp_modified_on_disk"
+            && e["binding_id"] == mine
+            && e["diff_summary"].to_string().contains("130")
+    })
+    .await;
+
+    // Go back to v1 in place.
+    let pulled = pull_working_copy(
+        &client,
+        &sid,
+        json!({"snapshot_id": v1, "binding_id": mine}),
+    )
+    .await;
+    assert!(pulled.in_place);
+    assert_eq!(pulled.flp_path, flp);
+    assert!(pulled.flint_instances.is_empty(), "v1 has no FLint saved");
+    // The project's own name and folder: no new folders next to it.
+    let entries: Vec<String> = std::fs::read_dir(&project)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    let mut sorted = entries.clone();
+    sorted.sort();
+    assert_eq!(sorted, vec![".flint", "Samples", "song.flp"], "{entries:?}");
+    // The edited kick is untouched; the pushed one sits next to it and the project points there.
+    assert_eq!(
+        std::fs::read(samples.join("Kick.wav")).unwrap(),
+        b"RIFF_KICK_EDITED"
+    );
+    assert_eq!(pulled.rewritten_sample_paths, 1);
+    let manifest = flint_flp::parse_flp_path(&flp).unwrap();
+    assert!((manifest.bpm - 124.0).abs() < 0.001);
+    let kick_path = PathBuf::from(manifest.channels[0].sample_path.clone().unwrap());
+    assert_eq!(std::fs::read(&kick_path).unwrap(), b"RIFF_KICK");
+    assert!(kick_path.starts_with(&samples));
+    // The unpushed file was backed up first, and the folder now builds on v1.
+    let backup_id = pulled.backup_id.clone().expect("backup made");
+    let backup = project
+        .join(".flint")
+        .join("backups")
+        .join(format!("{backup_id}.flp"));
+    assert_eq!(std::fs::read(&backup).unwrap(), unpushed);
+    let record: Value = serde_json::from_slice(
+        &std::fs::read(project.join(".flint").join(format!("{sid}.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record["base_snapshot_id"], v1.as_str());
+    assert_eq!(record["pending_reload"]["snapshot_id"], v1.as_str());
+    assert_eq!(record["pending_reload"]["backup_id"], backup_id.as_str());
+
+    // FLint's own write is not reported as a save: only "nothing to push" for the new base.
+    let clean = wait_event(&mut events, 10, "status after pull", |e| {
+        e["type"] == "flp_modified_on_disk"
+            && e["binding_id"] == mine
+            && e["diff_summary"] == json!([])
+    })
+    .await;
+    assert_eq!(clean["session_id"], sid.as_str());
+    expect_no_event(&mut events, 1500, "save event for FLint's own write", |e| {
+        e["type"] == "flp_modified_on_disk" && e["diff_summary"] != json!([])
+    })
+    .await;
+    let (_, status_now) = client.get(&format!("/bindings/{mine}")).await;
+    assert_eq!(status_now["base_snapshot_id"], v1.as_str());
+    assert_eq!(status_now["unpushed_changes"], json!([]), "{status_now}");
+
+    // Forward to v2: both samples are already here with the same content, nothing is copied.
+    let pulled = pull_working_copy(&client, &sid, json!({"binding_id": mine})).await;
+    assert_eq!(pulled.snapshot.id, v2);
+    assert_eq!(pulled.reused_local_samples, 2);
+    assert_eq!(pulled.files_written, 1, "only the project file");
+    // The collaborator's FLint now opens this project on this computer.
+    assert_eq!(pulled.flint_instances.len(), 1);
+    let (status, theirs_status) = client.get(&format!("/bindings/{theirs}")).await;
+    assert_eq!(status, 200, "{theirs_status}");
+    assert_eq!(theirs_status["binding"]["flp_path"], json!(flp));
+    let (_, bindings) = client.get("/bindings").await;
+    assert_eq!(bindings.as_array().unwrap().len(), 2, "mine and theirs");
+    let backup_count = std::fs::read_dir(project.join(".flint").join("backups"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "flp"))
+        .count();
+    assert_eq!(backup_count, 2);
+
+    // A collaborator who just joined: the first pull writes the project into their folder.
+    let joiner = "0011223344556677";
+    let joined_dir = base.join("Joined");
+    let first = pull_working_copy(
+        &client,
+        &sid,
+        json!({"binding_id": joiner, "out_dir": joined_dir}),
+    )
+    .await;
+    assert_eq!(first.flp_path, joined_dir.join("song.flp"));
+    assert_eq!(first.backup_id, None);
+    let (status, bound) = client.get(&format!("/bindings/{joiner}")).await;
+    assert_eq!(status, 200, "{bound}");
+    assert_eq!(bound["unpushed_changes"], json!([]), "{bound}");
+    // Without out_dir an unbound project cannot be pulled into.
+    let (status, body) = client
+        .post(
+            &format!("/sessions/{sid}/pull"),
+            json!({"binding_id": "9999999999999999"}),
+        )
+        .await;
+    assert_eq!((status, body["code"].as_str()), (400, Some("bad_request")));
+
+    // A push must wait while a pull may be replacing the project file.
+    let (status, slow) = client
+        .post(
+            &format!("/sessions/{sid}/pull"),
+            json!({"binding_id": mine, "snapshot_id": "01J00000000000000000000000", "wait_secs": 4}),
+        )
+        .await;
+    assert_eq!(status, 200, "{slow}");
+    let (status, body) = client
+        .post(
+            &format!("/sessions/{sid}/push"),
+            json!({"flp_path": flp, "note": "too early"}),
+        )
+        .await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (409, Some("job_busy")),
+        "{body}"
+    );
+    let job = client.wait_job(slow["job_id"].as_str().unwrap(), 30).await;
+    assert_eq!(job.status, JobStatus::Failed);
+
+    server.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&base);
+}

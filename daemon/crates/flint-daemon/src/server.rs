@@ -33,12 +33,13 @@ use flint_core::api::{
     JobInfo, JobKind, JobOutput, JobStatus, JoinResult, JoinSessionRequest, JoinSessionResponse,
     PeerState, ProfileResponse, ProfileUpdate, ProjectStatus, PruneRequest, PullRequest,
     PushRequest, SessionCreated, SessionState, SessionSummary, SettingsUpdate, ShareRequest,
-    ShareResponse, SyncRequest, API_VERSION, DAEMON_INFO_FILE, DEFAULT_PORT, TOKEN_HEADER,
+    ShareResponse, SyncRequest, API_VERSION, DAEMON_INFO_FILE, DEFAULT_PORT,
+    FEATURE_WORKING_COPY_PULL, TOKEN_HEADER,
 };
 use flint_core::{short, Comment, CrateItem, DaemonEvent};
 use flint_sync::{
-    NetworkMode, NodeOptions, PrefetchScope, PullOptions, PushOptions, SessionEvent, ShareOptions,
-    SyncError, SyncNode, TransferProgress,
+    NetworkMode, NodeOptions, PrefetchScope, PullOptions, PullResult, PushOptions, SessionEvent,
+    ShareOptions, SyncError, SyncNode, TransferProgress, WorkingCopyTarget,
 };
 use futures_lite::StreamExt;
 use serde::de::DeserializeOwned;
@@ -464,6 +465,21 @@ fn spawn_job<F>(state: &Arc<AppState>, kind: JobKind, session_id: &str, work: F)
 where
     F: Future<Output = Result<JobOutput, ApiErr>> + Send + 'static,
 {
+    try_spawn_job(state, kind, session_id, &[], work).expect("no conflicting kinds given")
+}
+
+/// [`spawn_job`], refused with 409 `job_busy` while a job of a `conflicts` kind is running
+/// for the same session (a push must not read the project while a pull replaces it).
+fn try_spawn_job<F>(
+    state: &Arc<AppState>,
+    kind: JobKind,
+    session_id: &str,
+    conflicts: &[JobKind],
+    work: F,
+) -> Result<String, ApiErr>
+where
+    F: Future<Output = Result<JobOutput, ApiErr>> + Send + 'static,
+{
     let job_id = ulid::Ulid::new().to_string();
     let job = JobInfo {
         job_id: job_id.clone(),
@@ -481,8 +497,22 @@ where
             if let Some(running) = jobs.by_id.values().find(|j| {
                 j.kind == kind && j.session_id == session_id && j.status == JobStatus::Running
             }) {
-                return running.job_id.clone();
+                return Ok(running.job_id.clone());
             }
+        }
+        if let Some(busy) = jobs.by_id.values().find(|j| {
+            conflicts.contains(&j.kind)
+                && j.session_id == session_id
+                && j.status == JobStatus::Running
+        }) {
+            return Err(ApiErr::new(
+                StatusCode::CONFLICT,
+                ErrorCode::JobBusy,
+                format!(
+                    "a {} is running for this session; try again when it has finished",
+                    format!("{:?}", busy.kind).to_lowercase()
+                ),
+            ));
         }
         jobs.by_id.insert(job_id.clone(), job.clone());
         jobs.order.push_back(job_id.clone());
@@ -528,7 +558,7 @@ where
             job: Box::new(finished),
         });
     });
-    job_id
+    Ok(job_id)
 }
 
 fn forget_old_jobs(jobs: &mut Jobs) {
@@ -741,6 +771,8 @@ impl From<SyncError> for ApiErr {
             SyncError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
                 (StatusCode::BAD_REQUEST, ErrorCode::BadRequest)
             }
+            SyncError::BadRequest(_) => (StatusCode::BAD_REQUEST, ErrorCode::BadRequest),
+            SyncError::NotFound(_) => (StatusCode::NOT_FOUND, ErrorCode::NotFound),
             _ => (StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::Internal),
         };
         Self::new(status, code, message)
@@ -903,6 +935,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
         api_version: API_VERSION,
         node_id: state.node.node_id(),
         uptime_secs: state.started.elapsed().as_secs(),
+        features: vec![FEATURE_WORKING_COPY_PULL.to_string()],
     })
 }
 
@@ -1109,20 +1142,26 @@ async fn push(
     }
     let st = state.clone();
     let sid = session_id.clone();
-    let job_id = spawn_job(&state, JobKind::Push, &session_id, async move {
-        let options = PushOptions {
-            note: req.note,
-            author_display_name: st.author(),
-            parent: req.parent,
-            preview_audio_path: req.preview_audio_path,
-            preview_peaks: req.preview_peaks,
-        };
-        let result = st.node.push_project(&sid, &req.flp_path, options).await?;
-        // The folder's base is now this version: bound plugins see "nothing to push".
-        report_project_status_for_file(&st, &req.flp_path).await;
-        schedule_prune(&st, &sid);
-        Ok(JobOutput::Push(result))
-    });
+    let job_id = try_spawn_job(
+        &state,
+        JobKind::Push,
+        &session_id,
+        &[JobKind::Pull],
+        async move {
+            let options = PushOptions {
+                note: req.note,
+                author_display_name: st.author(),
+                parent: req.parent,
+                preview_audio_path: req.preview_audio_path,
+                preview_peaks: req.preview_peaks,
+            };
+            let result = st.node.push_project(&sid, &req.flp_path, options).await?;
+            // The folder's base is now this version: bound plugins see "nothing to push".
+            report_project_status_for_file(&st, &req.flp_path).await;
+            schedule_prune(&st, &sid);
+            Ok(JobOutput::Push(result))
+        },
+    )?;
     Ok(Json(JobAccepted { job_id }))
 }
 
@@ -1132,6 +1171,9 @@ async fn pull(
     ApiJson(req): ApiJson<PullRequest>,
 ) -> ApiResult<JobAccepted> {
     ensure_session(&state, &session_id).await?;
+    if let Some(binding_id) = req.binding_id.clone() {
+        return pull_working_copy(state, session_id, binding_id, req).await;
+    }
     let out_dir = match req.out_dir {
         Some(dir) if !dir.is_absolute() => {
             return Err(ApiErr::bad_request(format!(
@@ -1154,6 +1196,101 @@ async fn pull(
         Ok(JobOutput::Pull(result))
     });
     Ok(Json(JobAccepted { job_id }))
+}
+
+/// `POST /sessions/{id}/pull` with `binding_id`: pull into the bound project (see
+/// [`SyncNode::pull_into_working_copy`]).
+async fn pull_working_copy(
+    state: Arc<AppState>,
+    session_id: String,
+    binding_id: String,
+    req: PullRequest,
+) -> ApiResult<JobAccepted> {
+    check_binding_id(&binding_id)?;
+    let target = match state.bindings.get(&binding_id) {
+        Some(b) if b.session_id != session_id => {
+            return Err(ApiErr::bad_request(format!(
+                "binding {binding_id} belongs to another session"
+            )))
+        }
+        Some(b) => WorkingCopyTarget::File(b.flp_path),
+        None => match req.out_dir {
+            Some(dir) if dir.is_absolute() => WorkingCopyTarget::NewIn(dir),
+            Some(dir) => {
+                return Err(ApiErr::bad_request(format!(
+                    "out_dir must be an absolute path: {}",
+                    dir.display()
+                )))
+            }
+            None => {
+                return Err(ApiErr::bad_request(
+                    "out_dir is required to pull into a project that is not bound yet",
+                ))
+            }
+        },
+    };
+    let st = state.clone();
+    let sid = session_id.clone();
+    let job_id = try_spawn_job(
+        &state,
+        JobKind::Pull,
+        &session_id,
+        &[JobKind::Push],
+        async move {
+            let options = PullOptions {
+                snapshot_id: req.snapshot_id,
+                wait: wait_from(req.wait_secs),
+                rewrite_sample_paths: req.rewrite_sample_paths,
+            };
+            let result = st
+                .node
+                .pull_into_working_copy(&sid, target, options)
+                .await?;
+            after_working_copy_pull(&st, &sid, &binding_id, &result).await;
+            Ok(JobOutput::Pull(result))
+        },
+    )?;
+    Ok(Json(JobAccepted { job_id }))
+}
+
+/// After FLint replaced a project file: point the bindings at it (the requesting one, and every
+/// FLint instance saved in the pulled file, so the project reconnects by itself when FL Studio
+/// reopens it), and make sure the watcher does not report FLint's own write as a save.
+async fn after_working_copy_pull(
+    state: &AppState,
+    session_id: &str,
+    binding_id: &str,
+    result: &PullResult,
+) {
+    let now = unix_now();
+    let mut ids = vec![binding_id.to_string()];
+    ids.extend(result.flint_instances.iter().map(|f| f.binding_id.clone()));
+    for id in ids {
+        let existing = state.bindings.get(&id);
+        if let Some(b) = &existing {
+            let elsewhere = b.session_id != session_id || b.flp_path != result.flp_path;
+            if elsewhere && id != binding_id {
+                // Already used by another project on this computer: never take it over.
+                continue;
+            }
+        }
+        let binding = Binding {
+            binding_id: id.clone(),
+            session_id: session_id.to_string(),
+            flp_path: result.flp_path.clone(),
+            created_at: existing.map(|b| b.created_at).unwrap_or(now),
+            updated_at: now,
+        };
+        if let Err(err) = state.bindings.upsert(binding) {
+            tracing::warn!("could not save binding {id}: {err}");
+        }
+    }
+    for b in state.bindings.list() {
+        if b.flp_path == result.flp_path {
+            start_watching(state, &b); // also records the new file's size and time
+        }
+    }
+    report_project_status_for_file(state, &result.flp_path).await;
 }
 
 /// `Documents/FLint/<session name>` (or the data dir when there is no Documents folder).
@@ -1500,7 +1637,10 @@ async fn project_status(state: &AppState, binding: Binding) -> ProjectStatus {
 
 /// Send `flp_modified_on_disk` for a binding with its current unpushed changes.
 async fn report_project_status(state: &AppState, binding: Binding) {
-    let status = project_status(state, binding).await;
+    emit_project_status(state, project_status(state, binding).await);
+}
+
+fn emit_project_status(state: &AppState, status: ProjectStatus) {
     let Some(changes) = status.unpushed_changes else {
         if let Some(err) = status.error {
             tracing::info!("{}: {err}", status.binding.flp_path.display());
@@ -1588,7 +1728,14 @@ async fn on_flp_saved(state: &AppState, binding_id: &str) {
         .lock()
         .unwrap()
         .insert(binding_id.to_string(), stamp);
-    report_project_status(state, binding).await;
+    let status = project_status(state, binding).await;
+    // A pull or restore may have replaced the file while this ran; then its own (newer)
+    // report stands, and this one would show changes against the old base.
+    let still_current = file_stamp(&status.binding.flp_path) == stamp
+        && state.last_saved.lock().unwrap().get(binding_id) == Some(&stamp);
+    if still_current {
+        emit_project_status(state, status);
+    }
 }
 
 // -----------------------------------------------------------------------------

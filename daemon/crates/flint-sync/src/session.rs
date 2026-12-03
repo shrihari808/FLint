@@ -1,3 +1,4 @@
+use crate::backups::{self, unix_ms};
 use crate::{SyncError, SyncNode};
 use anyhow::Context;
 use flint_core::{short, Comment, CrateItem, PeerEnvironment, ProjectManifest, Snapshot};
@@ -35,10 +36,20 @@ const PREFIX_LEGACY_BLOBS: &[u8] = b"blobs/";
 pub const WORKSPACE_DIR: &str = ".flint";
 
 // Result types are part of the daemon's API contract, so they live in `flint-core`.
+use flint_core::api::{BackupReason, PendingReload};
 pub use flint_core::api::{
     ParentSource, PrefetchReport, PruneReport, PullResult, PushResult, RotateResult,
     SessionCreated, SessionMeta, WorkspaceRecord,
 };
+
+/// Where a working-copy pull writes (see [`SyncNode::pull_into_working_copy`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkingCopyTarget {
+    /// Replace this project file (backed up first). Written fresh if it no longer exists.
+    File(PathBuf),
+    /// First checkout: write the project into this folder under its own file name.
+    NewIn(PathBuf),
+}
 
 /// How an invite ticket is generated.
 #[derive(Debug, Clone, Copy, Default)]
@@ -386,7 +397,7 @@ impl SyncNode {
             .context("failed to write snapshot entry to iroh-docs")?;
 
         // 6. This folder is now based on the snapshot we just pushed.
-        write_workspace_record(&project_dir, session_id, &snapshot.id)?;
+        write_workspace_record(&project_dir, session_id, &snapshot.id, None)?;
 
         Ok(PushResult {
             snapshot,
@@ -531,7 +542,9 @@ impl SyncNode {
             }
         }
 
-        write_workspace_record(&out_dir, session_id, &snapshot.id)?;
+        write_workspace_record(&out_dir, session_id, &snapshot.id, None)?;
+        let flint_instances =
+            flint_flp::flint_instances(&std::fs::read(&flp_path)?).unwrap_or_default();
 
         Ok(PullResult {
             snapshot,
@@ -541,6 +554,173 @@ impl SyncNode {
             downloaded_blobs,
             rewritten_sample_paths,
             original_flp_path,
+            in_place: false,
+            backup_id: None,
+            reused_local_samples: 0,
+            flint_instances,
+        })
+    }
+
+    /// Pull a snapshot into a working copy: the project folder you work in.
+    ///
+    /// Unlike [`Self::pull_snapshot`], no new folder is made. The project file is backed up to
+    /// `.flint/backups/` and replaced in one step (its file name is kept), samples this computer
+    /// already has with the same content are used where they are, other files are written into
+    /// the project folder without ever overwriting a different file, and the folder's record is
+    /// set to the pulled version with a pending reload (FL Studio still has the old one open).
+    pub async fn pull_into_working_copy(
+        &self,
+        session_id: &str,
+        target: WorkingCopyTarget,
+        options: PullOptions,
+    ) -> Result<PullResult, SyncError> {
+        let deadline = tokio::time::Instant::now() + options.wait;
+        let snapshot = self
+            .wait_for_snapshot(session_id, options.snapshot_id.as_deref(), deadline)
+            .await?;
+        // Make sure every file is on disk before changing anything.
+        let downloaded_blobs = self
+            .fetch_blobs(
+                session_id,
+                &snapshot.referenced_blobs(),
+                Some(&snapshot.author_node_id),
+                deadline,
+            )
+            .await?;
+        snapshot_dir_name(&snapshot.id)?; // the id comes from a collaborator: must be a ULID
+
+        let (flp_path, replacing) = match target {
+            WorkingCopyTarget::File(path) => {
+                let path = absolute(&path)?;
+                let replacing = path.is_file();
+                (path, replacing)
+            }
+            WorkingCopyTarget::NewIn(dir) => {
+                std::fs::create_dir_all(&dir)?;
+                let dir = absolute(&dir)?;
+                (
+                    unique_file(&dir.join(flp_file_name(&snapshot.flp_filename))),
+                    false,
+                )
+            }
+        };
+        let project_dir = match flp_path.parent() {
+            Some(dir) if dir.is_dir() => dir.to_path_buf(),
+            _ => {
+                return Err(SyncError::BadRequest(format!(
+                    "the project folder for {} does not exist",
+                    flp_path.display()
+                )))
+            }
+        };
+
+        let backup = if replacing {
+            let base = read_workspace_record(&project_dir, session_id).map(|r| r.base_snapshot_id);
+            Some(backups::create_backup(
+                &project_dir,
+                &flp_path,
+                base.as_deref(),
+                BackupReason::Pull,
+                Some(&snapshot.id),
+            )?)
+        } else {
+            None
+        };
+
+        let mut files_written = 0usize;
+        let mut reused_local_samples = 0usize;
+        let mut dest_by_asset_key: BTreeMap<String, PathBuf> = BTreeMap::new();
+        // Samples at the same path on this computer (your own samples, a shared library):
+        // keep the path stored in the project, so nothing is copied or rewritten.
+        for (raw, key) in &snapshot.sample_paths {
+            if dest_by_asset_key.contains_key(key) {
+                continue;
+            }
+            let (Some(hash_str), Some(local)) =
+                (snapshot.assets.get(key), local_sample(&project_dir, raw))
+            else {
+                continue;
+            };
+            if file_hash(&local).is_some_and(|h| Some(h) == parse_hash(hash_str).ok()) {
+                dest_by_asset_key.insert(key.clone(), PathBuf::from(raw));
+                reused_local_samples += 1;
+            }
+        }
+        // Everything else goes into the project folder, never over a different file.
+        for (rel_path, hash_str) in &snapshot.assets {
+            if dest_by_asset_key.contains_key(rel_path) {
+                continue;
+            }
+            let hash = parse_hash(hash_str)?;
+            let mut dest = sanitize_relative_join(&project_dir, rel_path);
+            if dest.exists() {
+                if file_hash(&dest) == Some(hash) {
+                    dest_by_asset_key.insert(rel_path.clone(), absolute(&dest)?);
+                    reused_local_samples += 1;
+                    continue;
+                }
+                let alt = sanitize_relative_join(
+                    &project_dir,
+                    &format!("Samples/{}/{}", short(hash_str, 8), basename(rel_path)),
+                );
+                if file_hash(&alt) == Some(hash) {
+                    dest_by_asset_key.insert(rel_path.clone(), absolute(&alt)?);
+                    reused_local_samples += 1;
+                    continue;
+                }
+                dest = unique_file(&alt);
+            }
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            self.export_blob_to_path(hash, &dest).await?;
+            dest_by_asset_key.insert(rel_path.clone(), absolute(&dest)?);
+            files_written += 1;
+        }
+
+        // The project file: build it next to the project, then swap it in.
+        let staging = project_dir
+            .join(WORKSPACE_DIR)
+            .join(format!("pull-{}.flp.tmp", snapshot.id));
+        std::fs::create_dir_all(project_dir.join(WORKSPACE_DIR))?;
+        self.export_blob_to_path(parse_hash(&snapshot.flp_blob)?, &staging)
+            .await?;
+        let mut bytes = std::fs::read(&staging)?;
+        let _ = std::fs::remove_file(&staging);
+        let mut rewritten_sample_paths = 0usize;
+        if options.rewrite_sample_paths && !snapshot.assets.is_empty() {
+            let resolver = SamplePathResolver::new(&snapshot, &dest_by_asset_key);
+            let (rewritten, count) =
+                flint_flp::rewrite_sample_paths(&bytes, |raw| resolver.resolve(raw))?;
+            if count > 0 {
+                bytes = rewritten;
+                rewritten_sample_paths = count;
+            }
+        }
+        let flint_instances = flint_flp::flint_instances(&bytes).unwrap_or_default();
+        backups::replace_file(&flp_path, &bytes)?;
+        files_written += 1;
+
+        let pending = PendingReload {
+            snapshot_id: Some(snapshot.id.clone()),
+            backup_id: backup.as_ref().map(|b| b.backup_id.clone()),
+            reason: BackupReason::Pull,
+            since_ms: unix_ms(),
+        };
+        write_workspace_record(&project_dir, session_id, &snapshot.id, Some(pending))?;
+
+        Ok(PullResult {
+            snapshot,
+            output_dir: project_dir,
+            flp_path,
+            files_written,
+            downloaded_blobs,
+            rewritten_sample_paths,
+            original_flp_path: None,
+            in_place: true,
+            backup_id: backup.map(|b| b.backup_id),
+            reused_local_samples,
+            flint_instances,
         })
     }
 
@@ -1532,6 +1712,7 @@ fn write_workspace_record(
     dir: &Path,
     session_id: &str,
     snapshot_id: &str,
+    pending_reload: Option<PendingReload>,
 ) -> Result<(), SyncError> {
     let path = workspace_record_path(dir, session_id);
     std::fs::create_dir_all(path.parent().expect("has parent"))?;
@@ -1539,9 +1720,53 @@ fn write_workspace_record(
         session_id: session_id.trim().to_string(),
         base_snapshot_id: snapshot_id.to_string(),
         updated_at: unix_now(),
+        pending_reload,
     };
     std::fs::write(path, serde_json::to_vec_pretty(&rec)?)?;
     Ok(())
+}
+
+/// `path`, or `name-2.ext`, `name-3.ext`, ... - the first one that does not exist yet.
+fn unique_file(path: &Path) -> PathBuf {
+    if !path.exists() {
+        return path.to_path_buf();
+    }
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let ext = path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    (2..)
+        .map(|n| path.with_file_name(format!("{stem}-{n}{ext}")))
+        .find(|candidate| !candidate.exists())
+        .expect("unbounded search")
+}
+
+/// BLAKE3 hash of a file on disk (`None` if it cannot be read).
+fn file_hash(path: &Path) -> Option<Hash> {
+    let mut hasher = blake3::Hasher::new();
+    let mut reader = BufReader::new(File::open(path).ok()?);
+    hasher.update_reader(&mut reader).ok()?;
+    Some(Hash::from(hasher.finalize()))
+}
+
+/// The file a sample path stored in a project points at on this computer, if it is a plain
+/// absolute path or a path relative to the project folder (FL Studio's `%FLStudio...%`
+/// placeholders are not resolved).
+fn local_sample(project_dir: &Path, raw: &str) -> Option<PathBuf> {
+    if raw.is_empty() || raw.contains('%') {
+        return None;
+    }
+    let path = Path::new(raw);
+    let local = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        project_dir.join(path)
+    };
+    local.is_file().then_some(local)
 }
 
 /// `dir`, or `dir-2`, `dir-3`, ... - the first one that does not exist yet.
@@ -1897,7 +2122,7 @@ mod tests {
     fn workspace_record_round_trips() {
         let dir = std::env::temp_dir().join(format!("flint_ws_{}", Ulid::new()));
         std::fs::create_dir_all(&dir).unwrap();
-        write_workspace_record(&dir, "sess", "01SNAP").unwrap();
+        write_workspace_record(&dir, "sess", "01SNAP", None).unwrap();
         let rec = read_workspace_record(&dir, "sess").unwrap();
         assert_eq!(rec.base_snapshot_id, "01SNAP");
         assert!(read_workspace_record(&dir, "other").is_none());

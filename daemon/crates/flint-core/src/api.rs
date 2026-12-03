@@ -10,7 +10,7 @@
 //! - Adding an endpoint, an optional request field, a response field or an event variant does
 //!   not change the version. Clients must ignore fields and event types they don't know.
 
-use crate::{Comment, CompatibilityReport, CrateItem, CrateItemKind, Snapshot};
+use crate::{Comment, CompatibilityReport, CrateItem, CrateItemKind, FlintInstance, Snapshot};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -51,7 +51,14 @@ pub struct HealthResponse {
     pub api_version: u32,
     pub node_id: String,
     pub uptime_secs: u64,
+    /// Optional features this daemon supports (additive; see [`FEATURE_WORKING_COPY_PULL`]).
+    #[serde(default)]
+    pub features: Vec<String>,
 }
+
+/// `POST /sessions/{id}/pull` accepts `binding_id` (pull into the bound project, with backups),
+/// and the `/bindings/{id}/backups`, `/restore` and `/reload-state` routes exist.
+pub const FEATURE_WORKING_COPY_PULL: &str = "working_copy_pull";
 
 // -----------------------------------------------------------------------------
 // Errors
@@ -79,6 +86,9 @@ pub enum ErrorCode {
     BlobsUnavailable,
     /// A project file could not be parsed (HTTP 422).
     ParseError,
+    /// Another job that must not run at the same time is running for this session, e.g. a
+    /// push while a pull replaces the project file (HTTP 409).
+    JobBusy,
     /// Anything else (HTTP 500).
     Internal,
 }
@@ -285,6 +295,13 @@ pub struct PullRequest {
     /// Rewrite sample paths inside the pulled `.flp`. Default true.
     #[serde(default = "default_true")]
     pub rewrite_sample_paths: bool,
+    /// Pull into this binding's project instead of a new folder (a working-copy pull): the
+    /// bound `.flp` is backed up to `.flint/backups/` and replaced in place, and the folder's
+    /// base becomes the pulled version. When the binding does not exist yet (a collaborator
+    /// who just joined), the project is written into `out_dir` (required then) and the binding
+    /// is created for it.
+    #[serde(default)]
+    pub binding_id: Option<String>,
 }
 
 impl Default for PullRequest {
@@ -294,6 +311,7 @@ impl Default for PullRequest {
             out_dir: None,
             wait_secs: None,
             rewrite_sample_paths: true,
+            binding_id: None,
         }
     }
 }
@@ -315,6 +333,20 @@ pub struct PullResult {
     pub rewritten_sample_paths: usize,
     /// Untouched copy of the `.flp` as pushed (only when paths were rewritten).
     pub original_flp_path: Option<PathBuf>,
+    /// True when the version replaced the bound project in place (a working-copy pull).
+    #[serde(default)]
+    pub in_place: bool,
+    /// Backup of the `.flp` that was replaced (working-copy pull; `None` on a first checkout).
+    #[serde(default)]
+    pub backup_id: Option<String>,
+    /// Samples already on this computer with the same content, used where they are instead
+    /// of being copied again.
+    #[serde(default)]
+    pub reused_local_samples: usize,
+    /// FLint instances saved in the pulled `.flp`. Empty: the version was saved without FLint,
+    /// so the project will not reconnect by itself after it is reopened.
+    #[serde(default)]
+    pub flint_instances: Vec<FlintInstance>,
 }
 
 /// `POST /sessions/{id}/sync` (runs as a job).
@@ -366,6 +398,47 @@ pub struct WorkspaceRecord {
     pub session_id: String,
     pub base_snapshot_id: String,
     pub updated_at: u64,
+    /// Set when FLint replaced the project file (pull or restore) and FL Studio still has to
+    /// reopen it. Cleared when the project is reopened or a save shows the new version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_reload: Option<PendingReload>,
+}
+
+/// The project file was replaced on disk while FL Studio may still have the old version open.
+/// Until it is reopened, saving in FL Studio would write the old project back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingReload {
+    /// Snapshot now on disk (`None` after restoring a backup whose base is unknown).
+    pub snapshot_id: Option<String>,
+    /// Backup of the file that was replaced (`None` on a first checkout).
+    pub backup_id: Option<String>,
+    pub reason: BackupReason,
+    /// When the file was replaced (unix milliseconds).
+    pub since_ms: u64,
+}
+
+/// What replaced a project file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupReason {
+    Pull,
+    Restore,
+}
+
+/// One backup in a project's `.flint/backups/` folder (`GET /bindings/{id}/backups`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupInfo {
+    /// Unix milliseconds when it was made; the files are `<id>.flp` and `<id>.json`.
+    pub backup_id: String,
+    /// File name of the project that was backed up.
+    pub flp_name: String,
+    /// Snapshot the backed-up file was based on, if known.
+    pub base_snapshot_id: Option<String>,
+    /// Why the file was replaced.
+    pub reason: BackupReason,
+    /// The snapshot (pull) or backup (restore) that replaced it.
+    pub replaced_by: Option<String>,
+    pub size: u64,
 }
 
 // -----------------------------------------------------------------------------

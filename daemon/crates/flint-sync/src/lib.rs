@@ -1,13 +1,17 @@
 //! Pure-P2P multi-writer sync engine powered by Iroh (`iroh`, `iroh-blobs`, `iroh-docs`, `iroh-gossip`).
 
+mod backups;
 mod node;
 mod session;
+
+pub use backups::{list_backups, BACKUPS_KEPT};
 
 pub use node::{write_private_file, NetworkMode, NodeOptions, SyncNode};
 pub use session::{
     read_workspace_record, LocalSession, ParentSource, PrefetchReport, PrefetchScope, PruneReport,
     PullOptions, PullResult, PushOptions, PushPreview, PushResult, RotateResult, SessionCreated,
-    SessionEvent, SessionMeta, ShareOptions, TransferProgress, WorkspaceRecord, WORKSPACE_DIR,
+    SessionEvent, SessionMeta, ShareOptions, TransferProgress, WorkingCopyTarget, WorkspaceRecord,
+    WORKSPACE_DIR,
 };
 
 use thiserror::Error;
@@ -22,6 +26,10 @@ pub enum SyncError {
     InvalidSessionId(String, String),
     #[error("invalid snapshot record from a collaborator: {0}")]
     InvalidSnapshot(String),
+    #[error("{0}")]
+    BadRequest(String),
+    #[error("{0}")]
+    NotFound(String),
     #[error("invalid invite ticket: {0}")]
     InvalidTicket(String),
     #[error("invalid blob hash '{0}': {1}")]
