@@ -330,10 +330,8 @@ juce::File DaemonClient::findDaemonExecutable() const
 
    #if JUCE_WINDOWS
     const juce::String exeName = "flint-daemon.exe";
-    const juce::String backgroundExeName = "flintd.exe";   // same server, no console window
    #else
     const juce::String exeName = "flint-daemon";
-    const juce::String backgroundExeName = "flintd";
    #endif
 
     juce::Array<juce::File> candidates;
@@ -343,7 +341,13 @@ juce::File DaemonClient::findDaemonExecutable() const
     candidates.add (pluginDir.getChildFile (exeName));
 
    #if JUCE_WINDOWS
-    // 2. Per-user install location (Checklist 9.2)
+    // 2. Installer location: C:\Program Files\FLint since beta.2 (the installer needs admin so it
+    //    can put the VST3 where FL Studio looks), then beta.1's per-user folder.
+    auto programFiles = juce::SystemStats::getEnvironmentVariable ("ProgramW6432", {});
+    if (programFiles.isEmpty())
+        programFiles = juce::SystemStats::getEnvironmentVariable ("ProgramFiles", {});
+    if (programFiles.isNotEmpty())
+        candidates.add (juce::File (programFiles).getChildFile ("FLint").getChildFile (exeName));
     auto localAppData = juce::SystemStats::getEnvironmentVariable ("LOCALAPPDATA", {});
     if (localAppData.isNotEmpty())
         candidates.add (juce::File (localAppData).getChildFile ("Programs").getChildFile ("FLint").getChildFile (exeName));
@@ -381,11 +385,14 @@ juce::File DaemonClient::findDaemonExecutable() const
 
     for (const auto& c : candidates)
     {
-        // Installed releases ship `flintd` next to `flint-daemon`: prefer it (it ignores the
-        // `serve` argument and never opens a console window).
-        auto background = c.getSiblingFile (backgroundExeName);
+       #if JUCE_WINDOWS
+        // The Windows installer ships `flintd.exe` next to `flint-daemon.exe`: prefer it (same
+        // server, but it never opens a console window). macOS and Linux have no console window
+        // to hide and ship only `flint-daemon`; a `flintd` left there by beta.1 is ignored.
+        auto background = c.getSiblingFile ("flintd.exe");
         if (background.existsAsFile())
             return background;
+       #endif
         if (c.existsAsFile())
             return c;
     }

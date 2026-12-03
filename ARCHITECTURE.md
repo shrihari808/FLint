@@ -80,12 +80,12 @@ FLint ships for **Windows and macOS** (Apple Silicon and Intel), the two platfor
 |---|---|---|
 | Data folder (`daemon.json`, keys, blobs) | `%LOCALAPPDATA%\FLint\FLint\data\` | `~/Library/Application Support/dev.FLint.FLint/` |
 | Plugin formats | VST3 | VST3 + AU |
-| Plugin install (no admin) | `%LOCALAPPDATA%\Programs\Common\VST3\` | `~/Library/Audio/Plug-Ins/VST3/` and `.../Components/` |
+| Plugin install | `C:\Program Files\Common Files\VST3\` (installer needs admin: FL Studio ignores the per-user folder) | `~/Library/Audio/Plug-Ins/VST3/` and `.../Components/` |
 | Plugin folders scanned | `Program Files\Common Files\VST3`/`CLAP`/`VST2`, `VSTPlugins`, per-user `Programs\Common` | `/Library/Audio/Plug-Ins/{VST3,VST,CLAP,Components}` and the same under `~/Library` |
 | FL plugin database | `Documents\Image-Line\<FL>\Presets\Plugin database\Installed` | `~/Documents/Image-Line/<FL>/Presets/Plugin database/Installed` |
 | Default pull folder | `Documents\FLint\<session>` | `~/Documents/FLint/<session>` |
 | Private files | protected by the per-user AppData ACL | `0600` files, `0700` data folder |
-| Daemon install (release) | `%LOCALAPPDATA%\Programs\FLint\` (`flint-daemon.exe` CLI + `flintd.exe`) | `~/Library/Application Support/dev.FLint.FLint/bin/` (`flint-daemon` + `flintd`) |
+| Daemon install (release) | `C:\Program Files\FLint\` (`flint-daemon.exe` CLI + `flintd.exe`) | `~/Library/Application Support/dev.FLint.FLint/bin/` (`flint-daemon` only; `flintd` exists to hide the Windows console) |
 | Auto-start (installer, `flint-daemon autostart enable`, or `PUT /settings`) | per-user `HKCU\...\Run` value `FLint` → `flintd.exe` (no console window) | per-user LaunchAgent `~/Library/LaunchAgents/dev.flint.daemon.plist` → `flintd` |
 | Log files (`flint-daemon logs`) | `<data folder>\logs\` | `~/Library/Logs/FLint/` |
 

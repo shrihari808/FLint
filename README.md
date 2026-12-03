@@ -10,7 +10,7 @@ Works on **Windows and macOS** (Apple Silicon and Intel), and Windows and Mac us
 
 Download the latest release from **[Releases](https://github.com/shrihari808/FLint/releases)**. Close FL Studio first.
 
-- **Windows:** run `FLint-<version>-windows-x64-setup.exe` (no administrator rights needed). If SmartScreen warns about an unrecognized app, click **More info → Run anyway** (betas aren't code-signed yet).
+- **Windows:** run `FLint-<version>-windows-x64-setup.exe` (Windows asks for administrator permission once: FL Studio only finds VST3 plugins in `C:\Program Files\Common Files\VST3`). If SmartScreen warns about an unrecognized app, click **More info → Run anyway** (betas aren't code-signed yet).
 - **macOS:** unzip `FLint-<version>-macos-universal.zip`, then **right-click `Install FLint.command` → Open → Open** (betas aren't notarized yet). Uninstall with `Uninstall FLint.command`.
 
 Then in FL Studio: **Options → Manage plugins → Find plugins**, and add **FLint** to a mixer insert (the Master insert if you want audio previews of the whole mix).

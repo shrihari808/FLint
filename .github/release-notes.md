@@ -6,15 +6,15 @@ FLint __VERSION__: peer-to-peer collaboration for FL Studio (Windows and macOS).
 
 Close FL Studio first.
 
-**Windows**: download `FLint-__VERSION__-windows-x64-setup.exe` and run it. No administrator rights are needed.
+**Windows**: download `FLint-__VERSION__-windows-x64-setup.exe` and run it. Windows asks for administrator permission once, because FL Studio only finds VST3 plugins in `C:\Program Files\Common Files\VST3`.
 - Windows SmartScreen may say *"Windows protected your PC"* because this beta isn't code-signed yet: click **More info → Run anyway**.
-- Installs the plugin to `%LOCALAPPDATA%\Programs\Common\VST3\FLint.vst3` and the FLint daemon to `%LOCALAPPDATA%\Programs\FLint`.
+- Installs the plugin to `C:\Program Files\Common Files\VST3\FLint.vst3` and the FLint daemon to `C:\Program Files\FLint`. Upgrading from beta.1 removes its per-user copies.
 
-**macOS** (Apple Silicon and Intel, macOS 11+) - download `FLint-__VERSION__-macos-universal.zip`, unzip it, then **right-click `Install FLint.command` → Open → Open** (a plain double-click is blocked because this beta isn't notarized yet).
+**macOS** (Apple Silicon and Intel, macOS 11+): download `FLint-__VERSION__-macos-universal.zip` from the **Assets** list below (not *Source code*), unzip it, then **right-click `Install FLint.command` → Open → Open** (a plain double-click is blocked because this beta isn't notarized yet).
 - Installs the VST3 and the Audio Unit into `~/Library/Audio/Plug-Ins/` and the daemon into `~/Library/Application Support/dev.FLint.FLint/bin`. No administrator password needed.
 
 **Then, in FL Studio:** Options → Manage plugins → **Find plugins**, and add **FLint** to a mixer insert (the Master insert for previews).
-If FLint doesn't appear on Windows, add `%LOCALAPPDATA%\Programs\Common\VST3` under *Plugin search paths* and scan again.
+If you added `%LOCALAPPDATA%\Programs\Common\VST3` as a search path for beta.1, you can remove it.
 
 ## First session
 
