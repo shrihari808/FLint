@@ -232,24 +232,27 @@ void FLintAudioProcessorEditor::SettingsCardBackdrop::paint (juce::Graphics& g)
         g.drawText (title, 22, topY + 10, w - 24, 18, juce::Justification::centredLeft, true);
     };
 
-    drawSection (10,  76,  "Profile");
-    drawSection (96,  116, "Sync & Disk Storage (Keep newest N versions)");
-    drawSection (222, 138, "Sharing & Access Control");
-    drawSection (370, 140, "About FLint");
-    drawSection (520, 128, "This Computer");
+    const auto L = layoutFor (bound);
+    drawSection (L.profile, 76, "Profile");
+    if (L.sync >= 0)
+        drawSection (L.sync, 116, "Sync & Disk Storage (Keep newest N versions)");
+    if (L.sharing >= 0)
+        drawSection (L.sharing, 138, "Sharing & Access Control");
+    drawSection (L.about, 140, "About FLint");
+    drawSection (L.thisComputer, 128, "This Computer");
 
     g.setFont (juce::Font (juce::FontOptions (11.5f)));
     g.setColour (palette::textSecondary);
-    juce::String aboutText =
-        "FLint plugin v" + juce::String (FLINT_VERSION_STRING)
-        + (daemonVersionText.isNotEmpty() ? ("  •  Daemon " + daemonVersionText) : "")
-        + "\nFLint plugin is free software under the GNU AGPL v3, with NO WARRANTY.\n"
-        + "Built with JUCE (AGPLv3). The separate flint-daemon is licensed under MIT.";
-    g.drawFittedText (aboutText, 22, 396, w - 24, 62, juce::Justification::topLeft, 4);
+    juce::String aboutText = "FLint plugin v" + juce::String (FLINT_VERSION_STRING);
+    if (daemonVersionText.isNotEmpty())
+        aboutText << text::spacedBullet << "Daemon " << daemonVersionText;
+    aboutText << "\nFLint plugin is free software under the GNU AGPL v3, with NO WARRANTY.\n"
+              << "Built with JUCE (AGPLv3). The separate flint-daemon is licensed under MIT.";
+    g.drawFittedText (aboutText, 22, L.about + 26, w - 24, 62, juce::Justification::topLeft, 4);
 
     g.setColour (palette::textSecondary);
     g.drawText ("newest versions' files kept on this computer (0 = keep all)",
-                22 + 72, 584, w - 24 - 72 - 76, 28, juce::Justification::centredLeft, true);
+                22 + 72, L.thisComputer + 64, w - 24 - 72 - 76, 28, juce::Justification::centredLeft, true);
 }
 
 void FLintAudioProcessorEditor::UnpushedBanner::paint (juce::Graphics& g)
@@ -344,6 +347,15 @@ FLintAudioProcessorEditor::FLintAudioProcessorEditor (FLintAudioProcessor& p)
         refreshSessionsList();
     };
     addAndMakeVisible (unlinkBtn);
+
+    styleSecondaryButton (setupSettingsBtn);
+    setupSettingsBtn.setTooltip ("Display name, start at login, logs and version, before you create or join a session");
+    setupSettingsBtn.onClick = [this]()
+    {
+        showSettingsOverSetup = ! showSettingsOverSetup;
+        updateHeaderAndVisibility();
+    };
+    addChildComponent (setupSettingsBtn);
 
     addAndMakeVisible (presenceStrip);
 
@@ -1644,8 +1656,33 @@ void FLintAudioProcessorEditor::updateHeaderAndVisibility()
     unlinkBtn.setVisible (isBound);
     presenceStrip.setVisible (isBound);
 
+    // Settings can be opened from the Setup screen too (beta.1 #2). The one settings view moves
+    // between the Settings tab and the editor itself, over the setup cards.
+    if (isBound)
+        showSettingsOverSetup = false;
+    const bool settingsOverSetup = ! isBound && showSettingsOverSetup;
+    setupSettingsBtn.setVisible (! isBound);
+    setupSettingsBtn.setButtonText (settingsOverSetup ? "Back" : "Settings");
+    if (settingsOverSetup)
+    {
+        if (settingsViewport.getParentComponent() != this)
+            addAndMakeVisible (settingsViewport);
+    }
+    else if (settingsViewport.getParentComponent() != &settingsTab)
+    {
+        settingsTab.addAndMakeVisible (settingsViewport);
+    }
+    settingsViewport.setVisible (isBound || settingsOverSetup);
+
+    // Without a session only the profile, This Computer and About cards make sense.
+    settingsContent.bound = isBound;
+    for (auto* c : std::initializer_list<juce::Component*> {
+             &syncLatestBtn, &syncAllBtn, &pruneKeepEditor, &pruneDryBtn, &pruneNowBtn,
+             &hideIpToggle, &shareWriteBtn, &shareReadBtn, &rotateBtn })
+        c->setVisible (isBound);
+
     tabs.setVisible (isBound);
-    setupViewport.setVisible (! isBound);
+    setupViewport.setVisible (! isBound && ! settingsOverSetup);
 
     if (isBound)
     {
@@ -1770,7 +1807,7 @@ void FLintAudioProcessorEditor::paint (juce::Graphics& g)
     }
 
     // Connection status indicator on the right (leaving space for retry button if visible)
-    int rightReserve = retryConnButton.isVisible() ? 66 : 0;
+    int rightReserve = (retryConnButton.isVisible() ? 66 : 0) + (setupSettingsBtn.isVisible() ? 76 : 0);
     auto statusArea = row1.withTrimmedRight (rightReserve);
     juce::Colour dotCol = palette::textMuted;
     juce::String statusLabel = connDetail;
@@ -1871,6 +1908,8 @@ void FLintAudioProcessorEditor::resized()
     roleButton.setBounds (66, 11, 58, 22);
     if (retryConnButton.isVisible())
         retryConnButton.setBounds (getWidth() - 68, 11, 56, 22);
+    if (setupSettingsBtn.isVisible())
+        setupSettingsBtn.setBounds (getWidth() - 12 - 70 - (retryConnButton.isVisible() ? 62 : 0), 11, 70, 22);
 
     // Header Row 2 & 3 (when bound)
     if (isBound)
@@ -1910,6 +1949,13 @@ void FLintAudioProcessorEditor::resized()
     // -------------------------------------------------------------------------
     // Unbound: Session Setup View
     // -------------------------------------------------------------------------
+    if (! isBound && showSettingsOverSetup)
+    {
+        settingsViewport.setBounds (mainArea);
+        layoutSettings (settingsViewport.getLocalBounds(), false);
+        return;
+    }
+
     if (! isBound)
     {
         setupViewport.setBounds (mainArea);
@@ -2022,38 +2068,49 @@ void FLintAudioProcessorEditor::resized()
     }
 
     // Tab 3: Settings & About
+    settingsViewport.setBounds (settingsTab.getLocalBounds());
+    layoutSettings (settingsViewport.getLocalBounds(), true);
+}
+
+void FLintAudioProcessorEditor::layoutSettings (juce::Rectangle<int> viewBounds, bool bound)
+{
+    const int cw = juce::jmax (360, viewBounds.getWidth() - 14);
+    const int pad = 22;
+    const int innerW = cw - pad * 2;
+    const auto L = SettingsCardBackdrop::layoutFor (bound);
+
+    // Profile
+    displayNameEditor.setBounds (pad, L.profile + 34, innerW - 106, 28);
+    saveNameBtn.setBounds (pad + innerW - 100, L.profile + 34, 100, 28);
+
+    // Sync & Disk (session only)
+    if (L.sync >= 0)
     {
-        settingsViewport.setBounds (settingsTab.getLocalBounds());
-        int cw = juce::jmax (360, settingsTab.getWidth() - 14);
-        const int pad = 22;
-        const int innerW = cw - pad * 2;
-
-        // Profile section (topY = 10, height = 76)
-        displayNameEditor.setBounds (pad, 44, innerW - 106, 28);
-        saveNameBtn.setBounds (pad + innerW - 100, 44, 100, 28);
-
-        // Sync & Disk section (topY = 96, height = 116)
-        syncLatestBtn.setBounds (pad, 130, 120, 28);
-        syncAllBtn.setBounds (pad + 128, 130, 100, 28);
-        pruneKeepEditor.setBounds (pad, 168, 64, 28);
-        pruneDryBtn.setBounds (pad + 72, 168, 86, 28);
-        pruneNowBtn.setBounds (pad + 166, 168, 130, 28);
-
-        // Sharing & Access section (topY = 222, height = 138)
-        hideIpToggle.setBounds (pad, 254, innerW, 24);
-        shareWriteBtn.setBounds (pad, 284, 146, 28);
-        shareReadBtn.setBounds (pad + 154, 284, 210, 28);
-        rotateBtn.setBounds (pad, 320, 146, 28);
-
-        // About FLint section (topY = 370, height = 140)
-        sourceLinkBtn.setBounds (pad, 466, 180, 28);
-
-        // This Computer section (topY = 520, height = 128)
-        autoStartToggle.setBounds (pad, 552, innerW, 24);
-        autoPruneEditor.setBounds (pad, 584, 64, 28);
-        autoPruneApplyBtn.setBounds (pad + innerW - 70, 584, 70, 28);
-        openLogsBtn.setBounds (pad, 616, 150, 28);
-
-        settingsContent.setSize (cw, juce::jmax (settingsTab.getHeight(), 658));
+        syncLatestBtn.setBounds (pad, L.sync + 34, 120, 28);
+        syncAllBtn.setBounds (pad + 128, L.sync + 34, 100, 28);
+        pruneKeepEditor.setBounds (pad, L.sync + 72, 64, 28);
+        pruneDryBtn.setBounds (pad + 72, L.sync + 72, 86, 28);
+        pruneNowBtn.setBounds (pad + 166, L.sync + 72, 130, 28);
     }
+
+    // Sharing & Access (session only)
+    if (L.sharing >= 0)
+    {
+        hideIpToggle.setBounds (pad, L.sharing + 32, innerW, 24);
+        shareWriteBtn.setBounds (pad, L.sharing + 62, 146, 28);
+        shareReadBtn.setBounds (pad + 154, L.sharing + 62, 210, 28);
+        rotateBtn.setBounds (pad, L.sharing + 98, 146, 28);
+    }
+
+    // About FLint
+    sourceLinkBtn.setBounds (pad, L.about + 96, 180, 28);
+
+    // This Computer
+    autoStartToggle.setBounds (pad, L.thisComputer + 32, innerW, 24);
+    autoPruneEditor.setBounds (pad, L.thisComputer + 64, 64, 28);
+    autoPruneApplyBtn.setBounds (pad + innerW - 70, L.thisComputer + 64, 70, 28);
+    openLogsBtn.setBounds (pad, L.thisComputer + 96, 150, 28);
+
+    settingsContent.setSize (cw, juce::jmax (viewBounds.getHeight(), L.total));
+    settingsContent.repaint();
 }

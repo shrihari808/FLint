@@ -74,6 +74,7 @@ private:
     void handleJobFinished (const flint::JobInfo& job);
 
     void updateHeaderAndVisibility();
+    void layoutSettings (juce::Rectangle<int> viewBounds, bool bound);
     void updateTimelineView();
     void updateCompatibilityView();
     void setToast (const juce::String& message, juce::Colour accent, bool showPullButtons = false);
@@ -113,7 +114,17 @@ private:
     class SettingsCardBackdrop : public juce::Component
     {
     public:
+        /** Top of each settings card. Without a session (Settings opened from the Setup screen)
+            the session-only cards (sync/storage, sharing) are left out: their tops are -1. */
+        struct Layout { int profile, sync, sharing, about, thisComputer, total; };
+        static Layout layoutFor (bool bound)
+        {
+            return bound ? Layout { 10, 96, 222, 370, 520, 658 }
+                         : Layout { 10, -1, -1, 96, 246, 384 };
+        }
+
         juce::String daemonVersionText;
+        bool bound = true;
         void paint (juce::Graphics& g) override;
     };
 
@@ -170,6 +181,8 @@ private:
     juce::TextButton retryConnButton { "Retry" };
     juce::TextButton copyTicketBtn   { "Copy Ticket" };
     juce::TextButton unlinkBtn       { "Switch" };
+    juce::TextButton setupSettingsBtn { "Settings" }; // Setup screen only: opens Settings before any session
+    bool showSettingsOverSetup = false;
     PresenceStrip presenceStrip;
 
     // Toast / Foreign-binding banner actions
