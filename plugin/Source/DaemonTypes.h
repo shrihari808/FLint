@@ -818,7 +818,7 @@ public:
             return;
 
         const juce::ScopedLock sl (getLock());
-        auto root = loadRoot();
+        auto root = loadRoot().clone(); // edit a copy: the cached one stays as on disk if the write fails
         if (! root.isObject())
             root = new juce::DynamicObject();
 
@@ -838,7 +838,7 @@ public:
             return;
 
         const juce::ScopedLock sl (getLock());
-        auto root = loadRoot();
+        auto root = loadRoot().clone();
         if (auto* obj = root.getDynamicObject())
         {
             obj->removeProperty (bindingId);
@@ -853,12 +853,42 @@ private:
         return cs;
     }
 
+    /** The parsed file, re-read only when its size or modification time changes. The editor
+        asks for the binding on every repaint (15 times a second), and other FLint instances
+        (possibly in other processes) may write the file at any time. Guarded by getLock(). */
+    struct Cache
+    {
+        juce::var root;
+        juce::Time modified;
+        juce::int64 size = -1;
+        bool valid = false;
+    };
+
+    static Cache& cache()
+    {
+        static Cache c;
+        return c;
+    }
+
     static juce::var loadRoot()
     {
         auto file = getStoreFile();
+        auto& c = cache();
         if (! file.existsAsFile())
+        {
+            c.valid = false;
             return {};
-        return juce::JSON::parse (file);
+        }
+        const auto modified = file.getLastModificationTime();
+        const auto size     = file.getSize();
+        if (! c.valid || c.modified != modified || c.size != size)
+        {
+            c.root     = juce::JSON::parse (file);
+            c.modified = modified;
+            c.size     = size;
+            c.valid    = true;
+        }
+        return c.root;
     }
 
     static void writeRoot (const juce::var& root)
@@ -866,7 +896,9 @@ private:
         auto file = getStoreFile();
         file.getParentDirectory().createDirectory();
         auto jsonText = juce::JSON::toString (root, false);
-        file.replaceWithText (jsonText);
+        cache().valid = false; // re-read on next use, whether or not the write worked
+        if (! file.replaceWithText (jsonText))
+            DBG ("FLint: could not write " << file.getFullPathName());
     }
 };
 

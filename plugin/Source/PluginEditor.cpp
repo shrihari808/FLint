@@ -797,6 +797,14 @@ void FLintAudioProcessorEditor::timerCallback()
 
 void FLintAudioProcessorEditor::changeListenerCallback (juce::ChangeBroadcaster*)
 {
+    // A different session (bind, rotate, rejoin): the old one's download status no longer applies.
+    auto binding = audioProcessor.getLocalBinding();
+    const juce::String sid = binding.has_value() ? binding->sessionId : juce::String();
+    if (sid != lastBoundSessionId)
+    {
+        lastBoundSessionId = sid;
+        downloadStatus.clear();
+    }
     updateHeaderAndVisibility();
     if (connState == DaemonClient::ConnectionState::Connected)
         refreshSessionState();
@@ -1500,7 +1508,7 @@ void FLintAudioProcessorEditor::handleAuditionCapturedPreview (float seekNorm)
 
     auto& player = audioProcessor.getAuditionPlayer();
     auto cur = player.getStatus();
-    if (cur.snapshotId == "__local_capture__" && cur.durationSecs > 0.0)
+    if (cur.snapshotId == "__local_capture__" && cur.durationSecs > 0.0 && ! cur.loading)
     {
         player.seekNormalized (seekNorm);
         if (! cur.playing)
@@ -1519,8 +1527,9 @@ void FLintAudioProcessorEditor::handleAuditionSnapshot (const SnapshotInfo& snap
     auto& player = audioProcessor.getAuditionPlayer();
     auto cur = player.getStatus();
 
-    // If clicking the already-loaded snapshot, toggle Play/Pause or seek directly.
-    if (cur.snapshotId == snap.id && cur.durationSecs > 0.0)
+    // If clicking the already-loaded snapshot, toggle Play/Pause or seek directly. (While it is
+    // still loading, the clip in the player is the previous one: don't seek that.)
+    if (cur.snapshotId == snap.id && cur.durationSecs > 0.0 && ! cur.loading)
     {
         if (fromPlayButton)
             player.togglePlayPause();

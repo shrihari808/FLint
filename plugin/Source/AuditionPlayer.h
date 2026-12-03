@@ -116,8 +116,10 @@ private:
     float currentOutputGain = 0.0f;
 
     mutable juce::CriticalSection metaLock;
-    juce::String currentSnapshotId;
+    juce::String currentSnapshotId;   // requested (may still be loading)
     juce::String currentLabel;
+    juce::String loadedSnapshotId;    // the clip actually in the active slot
+    juce::String loadedLabel;
     juce::String lastError;
     uint64_t requestGen = 0;
     std::optional<LoadRequest> pendingRequest;

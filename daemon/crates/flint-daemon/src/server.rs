@@ -224,6 +224,7 @@ pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
         last_saved: Mutex::new(HashMap::new()),
         syncing: Mutex::new(HashMap::new()),
         heartbeat_misses: Mutex::new(HashMap::new()),
+        prefetching: Mutex::new(HashMap::new()),
         autostart: config.autostart.clone(),
         log_dir: config.log_dir.clone(),
         _lock: lock,
@@ -375,6 +376,8 @@ struct AppState {
     syncing: Mutex<HashMap<String, HashSet<String>>>,
     /// (session_id, node_id) -> consecutive heartbeat checks the peer was not connected.
     heartbeat_misses: Mutex<HashMap<(String, String), u32>>,
+    /// session_id -> an auto-prefetch is running; `true` if another was asked for meanwhile.
+    prefetching: Mutex<HashMap<String, bool>>,
     autostart: Option<Autostart>,
     log_dir: PathBuf,
     /// Held for the life of the server: one daemon per data folder.
@@ -638,14 +641,7 @@ fn on_entry(state: &Arc<AppState>, session_id: &str, key: &str, remote: bool) {
         if remote && state.auto_prefetch {
             // Fetch the new version's files while its author is online, so a later pull is
             // instant and works even after they go offline.
-            let st = state.clone();
-            spawn_task(state, async move {
-                let wait = Duration::from_secs(60);
-                if let Err(err) = st.node.prefetch(&sid, PrefetchScope::Latest, wait).await {
-                    tracing::info!("auto-prefetch for {sid} incomplete: {err}");
-                }
-                schedule_prune(&st, &sid);
-            });
+            schedule_prefetch(state, &sid);
         }
     } else if let Some(rest) = key.strip_prefix("comments/") {
         // Key: comments/<snapshot_id>/<comment_id>
@@ -1643,6 +1639,38 @@ async fn put_settings(
 
 /// Keep only the newest N snapshots' files of a session on this machine (setting
 /// `auto_prune_keep`; 0 = off). History is never deleted.
+/// Prefetch the newest version's files, one run per session at a time. Joining a session
+/// delivers every historical snapshot at once; without this, each one started its own 60 s
+/// prefetch (and prune). Requests that arrive during a run are folded into one more run.
+fn schedule_prefetch(state: &Arc<AppState>, session_id: &str) {
+    {
+        let mut running = state.prefetching.lock().unwrap();
+        if let Some(again) = running.get_mut(session_id) {
+            *again = true;
+            return;
+        }
+        running.insert(session_id.to_string(), false);
+    }
+    let st = state.clone();
+    let sid = session_id.to_string();
+    spawn_task(state, async move {
+        loop {
+            let wait = Duration::from_secs(60);
+            if let Err(err) = st.node.prefetch(&sid, PrefetchScope::Latest, wait).await {
+                tracing::info!("auto-prefetch for {sid} incomplete: {err}");
+            }
+            schedule_prune(&st, &sid);
+            let mut running = st.prefetching.lock().unwrap();
+            if running.get(&sid).copied().unwrap_or(false) {
+                running.insert(sid.clone(), false);
+            } else {
+                running.remove(&sid);
+                break;
+            }
+        }
+    });
+}
+
 fn schedule_prune(state: &Arc<AppState>, session_id: &str) {
     let keep = state.settings.lock().unwrap().auto_prune_keep;
     if keep == 0 {

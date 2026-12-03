@@ -178,7 +178,9 @@ private:
                                      const juce::String& jsonBody,
                                      int timeoutMs = 8000);
 
-    bool runWebSocketSession (const DaemonInfo& info);
+    /** Opens /events, reports Connected (with `connectedDetail`) once the handshake succeeds,
+        and pumps events until the stream drops. False if the stream never opened. */
+    bool runWebSocketSession (const DaemonInfo& info, const juce::String& connectedDetail);
     void setConnectionState (ConnectionState newState, const juce::String& detail);
     void dispatchEvent (DaemonEvent ev);
 

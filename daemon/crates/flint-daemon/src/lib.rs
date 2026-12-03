@@ -100,11 +100,29 @@ async fn serve_until_stopped(opts: &ServeOptions) -> anyhow::Result<()> {
 
     tokio::select! {
         _ = tokio::signal::ctrl_c() => server.request_shutdown(),
+        // `pkill`, `launchctl bootout` and logout send SIGTERM on macOS / Linux: shut down
+        // cleanly too, so daemon.json doesn't point clients at a dead port.
+        _ = terminate_signal() => server.request_shutdown(),
         // Woken by POST /shutdown as well: wait() below returns right away then.
         _ = server.stopped() => {}
     }
     tracing::info!("shutting down");
     server.wait().await
+}
+
+/// Resolves when the process gets SIGTERM (never on Windows, which has no such signal).
+async fn terminate_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+                return;
+            }
+            Err(err) => tracing::warn!("cannot listen for SIGTERM: {err}"),
+        }
+    }
+    std::future::pending::<()>().await
 }
 
 /// Log to the terminal and to a daily log file in `log_dir` (the last

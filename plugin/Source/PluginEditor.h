@@ -145,6 +145,7 @@ private:
     flint::DaemonClient::ConnectionState connState = flint::DaemonClient::ConnectionState::Disconnected;
     juce::String connDetail;
     juce::String downloadStatus;   // e.g. "Downloading 3 files . 12.4 MB" while files arrive for this session
+    juce::String lastBoundSessionId;
     juce::String logDirPath;
     flint::ProfileInfo profile;
     std::vector<flint::SessionSummary> availableSessions;

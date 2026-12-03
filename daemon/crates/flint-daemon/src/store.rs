@@ -75,19 +75,26 @@ impl BindingStore {
     }
 
     /// Insert or replace a binding and save. Returns the previous one, if any.
+    /// If saving fails, nothing changes (memory and `bindings.json` never disagree).
     pub fn upsert(&self, binding: Binding) -> std::io::Result<Option<Binding>> {
         let mut map = self.map.lock().unwrap();
-        let previous = map.insert(binding.binding_id.clone(), binding);
-        self.save(&map)?;
+        let mut next = map.clone();
+        let previous = next.insert(binding.binding_id.clone(), binding);
+        self.save(&next)?;
+        *map = next;
         Ok(previous)
     }
 
+    /// Remove a binding and save. If saving fails, nothing changes.
     pub fn remove(&self, binding_id: &str) -> std::io::Result<Option<Binding>> {
         let mut map = self.map.lock().unwrap();
-        let removed = map.remove(binding_id);
-        if removed.is_some() {
-            self.save(&map)?;
+        if !map.contains_key(binding_id) {
+            return Ok(None);
         }
+        let mut next = map.clone();
+        let removed = next.remove(binding_id);
+        self.save(&next)?;
+        *map = next;
         Ok(removed)
     }
 

@@ -509,12 +509,13 @@ void DaemonClient::runEventLoop()
             lastHealth = health;
         }
 
-        backoffMs = 1000;
-        setConnectionState (ConnectionState::Connected,
-                            "v" + health.daemonVersion + " (:" + juce::String (info.port) + ")");
-
-        // Blocks until the WebSocket drops or threadShouldExit()
-        runWebSocketSession (info);
+        // Reports Connected once the event stream is open, then blocks until it drops or
+        // threadShouldExit(). Only a session that actually opened resets the backoff: if
+        // /health answers but /events keeps failing, retries slow down instead of flipping
+        // between Connected and Reconnecting every second.
+        const bool opened = runWebSocketSession (info, "v" + health.daemonVersion + " (:" + juce::String (info.port) + ")");
+        if (opened)
+            backoffMs = 1000;
 
         if (! eventThread.threadShouldExit())
         {
@@ -525,7 +526,7 @@ void DaemonClient::runEventLoop()
     }
 }
 
-bool DaemonClient::runWebSocketSession (const DaemonInfo& info)
+bool DaemonClient::runWebSocketSession (const DaemonInfo& info, const juce::String& connectedDetail)
 {
     juce::StreamingSocket sock;
     if (! sock.connect ("127.0.0.1", info.port, 3000))
@@ -560,6 +561,8 @@ bool DaemonClient::runWebSocketSession (const DaemonInfo& info)
 
     if (! headerText.startsWith ("HTTP/1.1 101"))
         return false;
+
+    setConnectionState (ConnectionState::Connected, connectedDetail);
 
     // Frame reader helper that drains `buffered` first, then reads from `sock`.
     size_t bufferedPos = 0;

@@ -275,10 +275,11 @@ pub struct PullRequest {
     #[serde(default)]
     pub snapshot_id: Option<String>,
     /// Folder the version is written into (as `<out_dir>/<snapshot_id>[-N]/`). Defaults to
-    /// `Documents/FLint/<session_id>`.
+    /// `Documents/FLint/<session name>` (the first 12 characters of the session ID if the
+    /// session has no name yet).
     #[serde(default)]
     pub out_dir: Option<PathBuf>,
-    /// How long to keep trying to download missing files. Default 30.
+    /// How long to keep trying to download missing files. Default 30, at most 3600.
     #[serde(default)]
     pub wait_secs: Option<u64>,
     /// Rewrite sample paths inside the pulled `.flp`. Default true.

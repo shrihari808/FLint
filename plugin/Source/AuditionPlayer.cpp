@@ -242,7 +242,12 @@ void AuditionPlayer::runLoaderLoop()
         {
             const juce::ScopedLock sl (metaLock);
             if (req->generation == requestGen)
+            {
                 lastError = "Could not decode audio preview file.";
+                // The previous clip is still the one in the slot: label it as such again.
+                currentSnapshotId = loadedSnapshotId;
+                currentLabel      = loadedLabel;
+            }
             loading.store (false, std::memory_order_release);
             continue;
         }
@@ -320,6 +325,8 @@ void AuditionPlayer::runLoaderLoop()
             const juce::ScopedLock sl (metaLock);
             if (req->generation != requestGen)
                 continue;
+            loadedSnapshotId = req->snapshotId;
+            loadedLabel      = req->label;
         }
 
         slots[nextSlot].buffer            = std::move (finalBuf);

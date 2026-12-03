@@ -53,8 +53,14 @@ void AudioCaptureEngine::arm (int barsToRecord, bool waitForBarBoundary)
     maxSamplesToRecord = 0;
 
     {
+        // "Re-record" replaces an unpushed preview: delete its file too, or every re-record
+        // would leave one behind in the previews folder.
         const juce::ScopedLock sl (resultLock);
-        completedPreview.reset();
+        if (completedPreview.has_value())
+        {
+            juce::File (completedPreview->filePath).deleteFile();
+            completedPreview.reset();
+        }
     }
 
     state.store ((int) State::Armed, std::memory_order_release);
