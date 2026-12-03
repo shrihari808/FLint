@@ -1,6 +1,6 @@
 # FLint - Context Handover
 
-*Written 2026-12-01 at `main` = `54228aa`; updated the same day: **`v0.3.0-beta.1` is published** (https://github.com/shrihari808/FLint/releases/tag/v0.3.0-beta.1), `main` = `e7e8d08` (the tagged commit). Read this first, then [`FLint_Dev_Checklist.md`](FLint_Dev_Checklist.md) (what's done / left) and [`ARCHITECTURE.md`](ARCHITECTURE.md) (design, API contract in §5.4).*
+*Written 2026-12-01; updated 2026-12-03: **`v0.3.0-beta.1` is published** (https://github.com/shrihari808/FLint/releases/tag/v0.3.0-beta.1) and was tested on Windows and macOS (results: [`testing/v0.3.0-beta.1/TESTING_LOG.md`](testing/v0.3.0-beta.1/TESTING_LOG.md)). **`0.3.0-beta.2`** (fixes for that backlog plus review fixes) is on branch `beta.2`, not yet released. Read this first, then [`FLint_Dev_Checklist.md`](FLint_Dev_Checklist.md) (what's done / left) and [`ARCHITECTURE.md`](ARCHITECTURE.md) (design, API contract in §5.4).*
 
 ## 1. What FLint is
 
@@ -18,16 +18,16 @@ Platforms: **Windows and macOS (Apple Silicon + Intel) are both V1.0 targets**, 
 | M1 parser / diff / plugin scanner | Done; real-project verification (checklist 1.4) not done |
 | M2 P2P engine | Done; physical two-machine test (2.5) not done |
 | M3 daemon server | Done in code, all tests pass on Windows + macOS CI |
-| M4 plugin MVP | Done in code, builds in CI; **never run inside FL Studio** (4.5) |
-| M5 audio previews | Done in code, builds in CI; **never run inside FL Studio** (5.3) |
+| M4 plugin MVP | Done in code; beta.1 ran in FL Studio on Windows and macOS (setup, create/join, push/pull worked; bugs fixed in beta.2). Compatibility tab and multi-instance not yet checked (4.5) |
+| M5 audio previews | Done in code, builds in CI; **not yet tested in FL Studio** (5.3) |
 | M6/M7 comments, stem crate | V1.1, not started |
-| M8/M9 real-world testing, installers, releases | First beta `v0.3.0-beta.1` **published** as a GitHub pre-release (unsigned Windows installer, macOS zip + install scripts, Linux seeder builds). Installers not yet tried on real machines; real-world testing not started |
+| M8/M9 real-world testing, installers, releases | `v0.3.0-beta.1` published and installed by two testers (Windows + macOS). Its Windows installer put the VST3 where FL Studio never looks, and the macOS zip shipped a stale `flintd`; both fixed in beta.2 along with the rest of the backlog. The Git-style Pull redesign (backlog #8) is planned for beta.3 |
 
-**Releases:** develop on the work laptop, verify with CI, then: push a `release/v<version>` branch for a **dry run** of `release.yml` (builds every download as workflow artifacts, publishes nothing) → fast-forward `main` → push tag `v<version>` (publishes a public GitHub pre-release; ask the owner first). The owner installs the published beta at home and tests with a friend on macOS. Fixes ship as `v0.3.0-beta.2`, … (bump `VERSION` **and** `daemon/Cargo.toml`). The `release-prep` and `release/v0.3.0-beta.1` branches are leftovers from the first release and can be deleted.
+**Releases:** develop on the work laptop, verify with CI, then: push a `release/v<version>` branch for a **dry run** of `release.yml` (builds every download as workflow artifacts, publishes nothing) → fast-forward `main` → push tag `v<version>` (publishes a public GitHub pre-release; ask the owner first). The owner installs the published beta at home and tests with a friend on macOS. To bump the version: `VERSION`, `daemon/Cargo.toml` **and** `daemon/Cargo.lock` (`cargo update -w`, or edit the five `flint-*` entries; CI builds with `--locked` and fails otherwise). The `release-prep` and `release/v0.3.0-beta.1` branches are leftovers from the first release and can be deleted.
 
-CI (`.github/workflows/ci.yml`, runs on every branch push): daemon tests on `windows-latest`, `macos-latest`, `macos-15-intel`; plugin build on Windows and macOS with `auval` on the AU. Last run on `main`: all green.
+CI (`.github/workflows/ci.yml`, runs on every branch push; a new push to the same branch cancels the running one): lint (`scripts/check_text.py`, rustfmt, clippy, version match), daemon tests on `ubuntu-latest`, `windows-latest`, `macos-latest`, `macos-15-intel`; plugin build on Windows and macOS with `auval` on the AU.
 
-**Most important next step:** load the plugin in FL Studio on the personal computer and go through checklist 4.5 and 5.3. Quick check that the newest wiring works: open a bound project → the daemon's `bindings.json` lists the `.flp` → Ctrl+S after a change → the "Unpushed changes" banner shows the diff within a second → Push → banner clears → reopen → banner shows unpushed changes immediately.
+**Most important next step:** release `v0.3.0-beta.2` (after the owner approves) and have both testers go through [`testing/v0.3.0-beta.2/TESTING_LOG.md`](testing/v0.3.0-beta.2/TESTING_LOG.md): the retests for backlog #1 to #7, then the steps beta.1 never reached (Compatibility, previews and A/B, Mac to Windows sync, branching, resilience, uninstall).
 
 ## 3. Repository map
 
@@ -37,10 +37,12 @@ README.md, CONTRIBUTING.md
 ARCHITECTURE.md           design; §3 Platforms table; §5.4 = API contract (source of truth for C++)
 .github/workflows/release.yml   v* tag -> GitHub Release; release/** branch -> dry run
 .github/release-notes.md  release notes template (__VERSION__, __REPO__, __SHA__)
-installer/windows/FLint.iss     Inno Setup per-user installer
+installer/windows/FLint.iss     Inno Setup installer (admin: the VST3 goes to Program Files\Common Files\VST3)
 installer/macos/*.command       macOS install / uninstall scripts (shipped in the zip)
 installer/linux/README-seeder.md
 scripts/third_party_notices.py  generates THIRD_PARTY_NOTICES.txt for each release
+scripts/check_text.py     CI text check: no em dashes in tracked files, ASCII-only C++ string literals
+testing/                  test logs, plans and screenshots per beta
 FLint_Dev_Checklist.md    phases, status, release plan, change log
 LICENSE.md                plugin AGPL-3.0-or-later, daemon MIT (why: JUCE's AGPL option)
 .github/workflows/ci.yml  Windows + macOS CI
@@ -50,7 +52,7 @@ daemon/crates/
   flint-vst-scan installed-plugin scanner (per-OS folder lists are testable functions)
   flint-sync     Iroh node: sessions, push/pull, prefetch, prune, rotate, preview_push, transfers
   flint-daemon   CLI + `serve` (server.rs; run_serve in lib.rs), bin/flintd.rs (same server,
-                 no console window on Windows: used at login and by the plugin),
+                 no console window; Windows only, macOS/Linux ship just flint-daemon),
                  lifecycle.rs (lock/logs/autostart), store.rs
                  (bindings.json, settings.json), watcher.rs (.flp save detection)
   flint-daemon/tests/server_api.rs  end-to-end HTTP/WS tests (two daemons, offline)
@@ -72,7 +74,8 @@ sidecar/          legacy Node V1 prototype (ISC), to be archived
 - **`api_version` = 1**, changes only when something existing changes meaning or is removed. Everything since has been additive.
 - **Bindings in JSON, not SQLite:** few records, no C dependency on every platform.
 - **Licensing:** plugin AGPL-3.0-or-later (JUCE's free option requires it), daemon MIT. Any public download, betas included, must link to its source.
-- **Distribution:** GitHub Releases from version tags, per-OS installers without admin rights, unsigned betas first, signed V1.0 (plan: checklist 9.4).
+- **Distribution:** GitHub Releases from version tags, unsigned betas first, signed V1.0 (plan: checklist 9.4). The Windows installer needs admin since beta.2: FL Studio only scans `C:\Program Files\Common Files\VST3`, so beta.1's per-user install was never found. macOS stays admin-free (`~/Library/Audio/Plug-Ins`).
+- **No em dashes anywhere** (code, UI, docs, commits), and C++ string literals stay ASCII: `juce::String(const char*)` reads bytes as Latin-1, which garbled beta.1's UI. Use `flint::text::bullet` / `dot` (`FLintLookAndFeel.h`) for symbols. `scripts/check_text.py` enforces both in CI.
 
 ## 5. Working on the two computers
 
@@ -100,13 +103,15 @@ Run the daemon: `flint-daemon --data-dir <tmp> serve --local-only --port 0` (dat
 - **Unauthenticated GitHub API** (used to check CI from the work laptop) is limited to 60 requests/hour; poll slowly.
 - **Tests that make HTTP requests** must install a rustls provider first (Iroh builds `reqwest` with rustls but no provider): `rustls::crypto::ring::default_provider().install_default()`.
 - **The daemon holds an OS lock on its data folder**; `session` CLI commands refuse to run while `serve` is running (use the HTTP API instead).
-- **Presence (online/offline, heartbeat, "Syncing")** isn't asserted in tests (loopback gossip timing); it has never been observed on two real machines.
+- **Presence:** a peer's `NeighborUp` fires before its `peers/<id>/env` record (display name) syncs, so the daemon also emits `peer_presence` when that record arrives (beta.2; covered by `joining_peer_and_rename_reach_the_other_daemon_live`). Heartbeat timeouts and "Syncing" are still not asserted in tests.
+- **Jobs:** a job can finish before the HTTP reply with its id reaches the plugin, so the plugin re-checks the job with `GET /jobs/{id}` after it gets the id, on reconnect and on `events_dropped`. The daemon returns the running job's id for a second Pull or Push on the same session.
 - **macOS start-at-login** writes a LaunchAgent that only takes effect at the next login; untested on a real Mac.
 
 ## 7. Next steps (in order)
 
-0. ~~Ship the beta~~ - done: `v0.3.0-beta.1` published 2026-12-01 (dry run and release passed first time). Next is acting on test feedback: collect logs (plugin → Settings → Open Log Folder), fix, release `-beta.2`.
-1. **FL Studio verification** on the personal computer, from the installed beta: checklist 4.5 and 5.3, plus the binding check in §2 above. Also check the installers themselves (per-user install, start at login without a console window, uninstall keeps data) and the Settings "This Computer" card.
+0. ~~Ship the beta~~ - done: `v0.3.0-beta.1` published 2026-12-01 and tested; its backlog #1 to #7 is fixed on `beta.2`. Next: CI green, `release/v0.3.0-beta.2` dry run, then tag `v0.3.0-beta.2` (ask the owner first).
+1. **Retest with beta.2** using `testing/v0.3.0-beta.2/TESTING_LOG.md`: installers (UAC prompt, FL Studio finds the plugin, beta.1 leftovers removed, start at login, uninstall keeps data), then checklist 4.5 and 5.3.
+1b. **beta.3:** the Git-style Pull redesign (backlog #8), plus items deferred from the beta.2 review: duplicated / Saved As projects share one `bindingId` (Push can upload the wrong `.flp`), the watcher never retries a missing bound folder, one shared HTTP thread in the plugin (a slow request blocks the others), display-name spoofing between peers.
 2. **Real-project checks** (1.4): a fixture corpus of 5–10 real projects (two saved on a Mac), the "save twice, diff" noise check, fuzzing the parser.
 3. **Two-machine test** (2.5) on different networks, including presence and a Windows ↔ Mac session.
 4. Open daemon items: fill `fl_version` (1.3), how FL for Mac names AU plugins in a `.flp` (1.3), multi-parent "manual merge" push (4.4), seeder as a background service on Windows/macOS (2.3).

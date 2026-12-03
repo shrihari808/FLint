@@ -3,7 +3,7 @@
 
 > See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full system design, data model, IPC contract, security model (§7) and disk-usage model (§8).
 >
-> **Current version:** `0.3.0-beta.1`: first beta **published** 2026-12-01 as a GitHub pre-release ([release](https://github.com/shrihari808/FLint/releases/tag/v0.3.0-beta.1)) · **Last updated:** 2026-12-01 · **Next:** install it on Windows and macOS and verify every feature in FL Studio (4.5, 5.3, the installers in 9.2), with a real Windows ↔ Mac session (2.5, 8); real-project checks (1.4). Fixes ship as `0.3.0-beta.2`, … (bump `VERSION` and `daemon/Cargo.toml`, push the tag)
+> **Current version:** `0.3.0-beta.2` (in progress on branch `beta.2`): fixes for the beta.1 test backlog ([testing/v0.3.0-beta.1/TESTING_LOG.md](./testing/v0.3.0-beta.1/TESTING_LOG.md)) plus review fixes; previous release `0.3.0-beta.1` published 2026-12-01 ([release](https://github.com/shrihari808/FLint/releases/tag/v0.3.0-beta.1)) · **Last updated:** 2026-12-03 · **Next:** publish `v0.3.0-beta.2`, then retest on Windows and macOS with [testing/v0.3.0-beta.2/TESTING_LOG.md](./testing/v0.3.0-beta.2/TESTING_LOG.md) (installers in 9.2, Compatibility, previews 5.3, a real Windows ↔ Mac session 2.5 / 8). The Git-style Pull redesign is planned for `0.3.0-beta.3`. To bump: `VERSION`, `daemon/Cargo.toml` and `daemon/Cargo.lock`, then push the tag
 
 ---
 
@@ -227,7 +227,7 @@
 > **Done when:** two people complete a push → pull → edit → push loop entirely inside FL Studio, and reopening the project reconnects automatically.
 
 ### 4.0 - Build & Install Without Admin
-- [~] Install the built plugin to the **per-user** plugin folder, never a system folder: Windows `%LOCALAPPDATA%\Programs\Common\VST3` *(done; the release installer does it)*; macOS `~/Library/Audio/Plug-Ins/VST3` and `~/Library/Audio/Plug-Ins/Components` (AU) *(the release's `Install FLint.command` does it; pending Mac test)*
+- [~] Install the built plugin where the host finds it: Windows `C:\Program Files\Common Files\VST3` (the only VST3 folder FL Studio scans; the installer needs admin since 0.3.0-beta.2, beta.1's per-user folder was never scanned); macOS `~/Library/Audio/Plug-Ins/VST3` and `~/Library/Audio/Plug-Ins/Components` (AU) *(the release's `Install FLint.command` does it; pending Mac test)*
 - [x] CMake builds AU on macOS (as well as VST3), as a universal arm64 + x86_64 binary for macOS 11+ *(built in CI on macOS; `auval` passes)*
 - [ ] Confirm FL Studio finds and loads it after a plugin scan, on Windows and on macOS (both VST3 and AU), and that `auval -v aufx Flnt Flnt` passes
 
@@ -339,19 +339,19 @@
 
 ## Phase 9 - Packaging, CI & Release Engineering (M9, part of V1.0)
 
-> **Done when:** a collaborator who has never seen the repo installs FLint from a single download and joins a session in under 5 minutes, without admin rights.
+> **Done when:** a collaborator who has never seen the repo installs FLint from a single download and joins a session in under 5 minutes (on Windows one UAC prompt, because FL Studio only scans the system VST3 folder; no admin on macOS).
 
 ### 9.1 - Continuous Integration (GitHub Actions)
 - [x] Daemon job on `windows-latest`, `macos-latest` (Apple Silicon) and `macos-15-intel` (Intel): `cargo test --workspace --locked` (`.github/workflows/ci.yml`; first run passed on all three, 2026-11-30)
-- [x] Lint job: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `VERSION` = `daemon/Cargo.toml` version
+- [x] Lint job: `scripts/check_text.py` (no em dashes in tracked files, ASCII-only string literals in `plugin/Source`), `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `VERSION` = `daemon/Cargo.toml` version
 - [x] Daemon tests on Linux (`ubuntu-latest`) as well, since seeders run there
 - [x] Plugin job on Windows and macOS: CMake build (JUCE via `FetchContent`), plus `auval` validation of the AU on macOS *(first run passed, 2026-11-30)*
 - [ ] Nightly job running the `--ignored` internet test
 - [x] Release workflow `.github/workflows/release.yml` (details in 9.4): builds and packages everything on a `v*` tag (publishes) or a `release/**` branch (dry run, artifacts only). Dry run and the `v0.3.0-beta.1` release both passed first time (2026-12-01). Signing is still to do (9.2).
 
 ### 9.2 - Installer & Updates
-- [~] **Windows per-user installer** (no admin), Inno Setup `installer/windows/FLint.iss`: `flint-daemon.exe` + `flintd.exe` → `%LOCALAPPDATA%\Programs\FLint\`, `FLint.vst3` → `%LOCALAPPDATA%\Programs\Common\VST3\`, optional start-at-login (Run → `flintd.exe`), starts the daemon after install, stops it before upgrades, uninstaller (keeps user data) *(built by CI; install not yet tried)*
-- [~] **macOS (beta):** `FLint-<v>-macos-universal.zip` with ad-hoc-signed universal `flint-daemon` + `flintd` (`lipo` of arm64 and x86_64), `FLint.vst3`, `FLint.component`, and `installer/macos/Install FLint.command` / `Uninstall FLint.command` (copy into `~/Library/...`, clear quarantine, write and start the LaunchAgent, refresh the AU cache; no admin) *(built by CI; install not yet tried on a Mac)*
+- [~] **Windows installer** (admin since 0.3.0-beta.2), Inno Setup `installer/windows/FLint.iss`: `flint-daemon.exe` + `flintd.exe` → `C:\Program Files\FLint\`, `FLint.vst3` → `C:\Program Files\Common Files\VST3\` (where FL Studio looks), optional start-at-login (`flint-daemon autostart enable` run as the signed-in user), starts the daemon after install, stops it before upgrades, removes beta.1's per-user copies and uninstall entry, uninstaller (keeps user data) *(beta.1 install tested: the VST3 was in a folder FL Studio never scans; beta.2 fix pending retest)*
+- [~] **macOS (beta):** `FLint-<v>-macos-universal.zip` with one ad-hoc-signed universal `flint-daemon` (`lipo` of arm64 and x86_64; the Windows-only `flintd` is no longer shipped since 0.3.0-beta.2), `FLint.vst3`, `FLint.component`, and `installer/macos/Install FLint.command` / `Uninstall FLint.command` (copy into `~/Library/...`, clear quarantine, write and start the LaunchAgent, refresh the AU cache; no admin; refuses to run from the source-code zip) *(beta.1 installed on a Mac; beta.2 changes pending retest)*
 - [ ] **macOS (V1.0):** signed + notarized per-user `.pkg` or `.dmg` replacing the scripts
 - [ ] Code-sign the executables: Windows Authenticode (avoid SmartScreen "unknown publisher"); macOS Developer ID signing + notarization + stapling (Gatekeeper blocks unsigned plugins and binaries). Needs an Apple Developer account.
 - [ ] Update check: daemon checks GitHub Releases weekly and tells the plugin "Update available"
@@ -373,11 +373,11 @@
 
 > Users download FLint from the repository's **GitHub Releases** page. A release is created by pushing a version tag; CI builds every file and attaches it, so nothing is built on a developer machine.
 
-- [x] **Versioning:** one version in the root `VERSION` file (now `0.3.0-beta.1`). CMake reads it (numeric part for JUCE, full string as `FLINT_VERSION_STRING`, shown in the plugin's About); `daemon/Cargo.toml` must match (CI lint job + release workflow check it); the release tag must be `v<VERSION>`.
+- [x] **Versioning:** one version in the root `VERSION` file (now `0.3.0-beta.2`). CMake reads it (numeric part for JUCE, full string as `FLINT_VERSION_STRING`, shown in the plugin's About); `daemon/Cargo.toml` must match (CI lint job + release workflow check it) and `daemon/Cargo.lock` must be updated with it (`cargo update -w`; CI builds with `--locked`); the release tag must be `v<VERSION>`.
 - [~] **Release workflow** (`.github/workflows/release.yml`, on `v*` tags; dry run on `release/**` branches): builds on Windows, macOS and Linux (x64 + arm64) runners, then creates a GitHub Release (marked *pre-release* for `-beta` versions) with these files *(used for `v0.3.0-beta.1`)*:
   | File | Contents |
   |---|---|
-  | `FLint-<ver>-windows-x64-setup.exe` | per-user installer: daemon, `FLint.vst3`, auto-start (9.2) |
+  | `FLint-<ver>-windows-x64-setup.exe` | installer (admin): daemon, `FLint.vst3`, auto-start (9.2) |
   | `FLint-<ver>-macos-universal.pkg` | per-user installer: universal daemon, `FLint.vst3`, `FLint.component`, LaunchAgent (9.2) |
   | `flint-daemon-<ver>-linux-x64.tar.gz`, `-linux-arm64.tar.gz` | daemon only, for seeders on a VPS / Raspberry Pi |
   | `flint-daemon-<ver>-windows-x64.zip`, `-macos-universal.tar.gz` | daemon only (seeder / CLI use without the plugin) |
@@ -387,7 +387,7 @@
 - [x] **Beta phase (before signing certificates exist):** publish GitHub *pre-releases* for testers, unsigned (macOS builds ad-hoc signed). Include a "first launch" note: Windows SmartScreen → *More info → Run anyway*; macOS → ad-hoc signed build (`codesign -s -`) so it runs on Apple Silicon, opened with *right-click → Open* (or `xattr -dr com.apple.quarantine` on the plugin bundles). Testers on both OSes.
 - [ ] **Signed releases (V1.0):** the release workflow signs and notarizes using secrets stored in GitHub (Apple Developer ID certificate + notarization API key; Windows signing certificate or Azure Trusted Signing). Costs: Apple Developer Program yearly fee; Windows signing certificate or service.
 - [ ] **Update check** (9.2) reads the newest non-pre-release from the GitHub Releases API; beta testers can opt into pre-releases. Notify only (no auto-updater in V1.0).
-- [ ] **Smoke test each release** on a clean Windows and a clean Mac user account: download, install without admin, plugin appears in FL Studio, join a session made on the other OS.
+- [ ] **Smoke test each release** on a clean Windows and a clean Mac user account: download, install (admin on Windows only), plugin appears in FL Studio, join a session made on the other OS.
 
 ---
 
@@ -406,6 +406,7 @@
 
 | Version | Date | Highlights |
 |---|---|---|
+| 0.3.0-beta.2 *(in progress)* | 2026-12-03 | Fixes from beta.1 testing: Windows installer puts the VST3 in `C:\Program Files\Common Files\VST3` (admin) and cleans up beta.1; Settings reachable from the Setup screen; garbled UI text fixed (ASCII-only string literals, checked in CI) and no em dashes anywhere; macOS zip ships one daemon binary and the installer refuses the source zip; joining peers and renames show up live. Review fixes: pulled files can no longer be written outside the pull folder; `wait_secs` capped; a crashed job ends Failed; one Pull / Push per session at a time (daemon dedupe, plugin buttons disabled while a job runs, no lost "job finished" events); coalesced prefetch on join; bindings saved before memory is changed; SIGTERM handled on macOS/Linux; plugin bindings cached; reconnect backoff fixed; preview and audition fixes. The Git-style Pull redesign moves to beta.3 |
 | [0.3.0-beta.1](https://github.com/shrihari808/FLint/releases/tag/v0.3.0-beta.1) | 2026-12-01 | **First beta, published as a GitHub pre-release** (Windows installer, macOS zip, Linux seeder builds, notices, checksums): `VERSION` file as the single version; windowless `flintd` for login items and plugin launches; Windows Inno Setup per-user installer; macOS zip with install / uninstall scripts; Linux seeder builds; release workflow (`v*` tag → GitHub Release, `release/**` → dry run); generated third-party notices; README, CONTRIBUTING, seeder guide; plugin Settings "This Computer" card (start at login, auto-prune, log folder) and download progress in the header; CI lint (rustfmt + clippy) and Linux tests |
 | *(unreleased)* | 2026-12-01 | Plugin registers its bindings with the daemon (`PUT/GET/DELETE /bindings/{id}`; `plugin_bindings.json` kept as a local cache, migrated on first connect), save notifications matched by `binding_id`, unpushed banner loaded on open, "Syncing" peer pills. Compiled in CI on Windows + macOS; not yet run in FL Studio |
 | *(unreleased)* | 2026-11-30 | M4 + M5 plugin implementation (pending FL Studio verification): lock-free `PluginProcessor` transport tracking & `bindingId` state, shared background HTTP/1.1 + WebSocket `DaemonClient`, dark DAW-native tabbed UI (Setup, branch-graph Timeline, Compatibility, Settings + AGPL About), lock-free `AudioCaptureEngine` (bar-synced FLAC + 96-bin peaks), and `-14 dBFS` loudness-matched A/B `AuditionPlayer` with clickable waveform strips. M3 complete in code: project bindings API + save watcher with live unpushed diff, auto-prune, settings API, OS-level instance lock, rotating log files, start at login (Windows/macOS/Linux), presence heartbeat + `syncing`, `sync_progress`. Earlier today: Licensing: plugin AGPL-3.0-or-later (JUCE AGPL option), daemon MIT; release plan (9.4). macOS is a V1.0 target: cross-OS sample paths, portable pulled file names, macOS zip junk ignored, macOS per-user plugin folders (AU), owner-only key/token files, AU + universal plugin build, Windows + macOS CI. M3 API server: `flint-daemon serve` (axum HTTP + WebSocket on 127.0.0.1), token/Origin/Host checks, `daemon.json` discovery, jobs, live events from P2P changes, presence, auto-prefetch, API contract in `flint_core::api` + ARCHITECTURE §5.4, two-daemon HTTP test |

@@ -5,7 +5,7 @@ cmake_minimum_required(VERSION 3.22)
 set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "macOS architectures")
 set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version")
 
-# One version for the whole project lives in ../VERSION (e.g. "0.3.0-beta.1"). CMake and JUCE
+# One version for the whole project lives in ../VERSION (e.g. "0.3.0-beta.2"). CMake and JUCE
 # need the numeric part; the full string is passed to the code as FLINT_VERSION_STRING.
 file(STRINGS "${CMAKE_CURRENT_LIST_DIR}/../VERSION" FLINT_VERSION_FULL LIMIT_COUNT 1)
 string(REGEX MATCH "^[0-9]+[.][0-9]+[.][0-9]+" FLINT_VERSION_NUMERIC "${FLINT_VERSION_FULL}")

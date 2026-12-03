@@ -2,6 +2,14 @@
 
 Manual test runs of FLint releases on real machines, one folder per release under test. Automated tests live with the code (`cargo test --workspace` in `daemon/`, CI in `.github/workflows/`).
 
+## v0.3.0-beta.2
+
+Fixes for the beta.1 backlog #1 to #7 plus review fixes (#8 moves to beta.3).
+
+| File | What it is |
+|---|---|
+| [TESTING_LOG.md](v0.3.0-beta.2/TESTING_LOG.md) | Retest checklist for #1 to #7, then the steps beta.1 never reached (Compatibility, previews, macOS to Windows sync, branching, resilience, uninstall) |
+
 ## v0.3.0-beta.1
 
 First live test: Windows (x64) + a collaborator on macOS, 2026-12-01 to 2026-12-02.
@@ -9,7 +17,7 @@ First live test: Windows (x64) + a collaborator on macOS, 2026-12-01 to 2026-12-
 | File | What it is |
 |---|---|
 | [TESTING_LOG.md](v0.3.0-beta.1/TESTING_LOG.md) | Step-by-step checklist with results, the beta.2 backlog (#1 to #8), and the required Git-style Pull redesign |
-| [beta.2-plan.md](v0.3.0-beta.1/beta.2-plan.md) | Proposed implementation plan for beta.2 (drafted during the test session, not yet approved) |
+| [beta.2-plan.md](v0.3.0-beta.1/beta.2-plan.md) | Implementation plan for beta.2 drafted during the test session (superseded: beta.2 shipped #1 to #7, see the backlog's Status column) |
 | [beta.2-plan-review.md](v0.3.0-beta.1/beta.2-plan-review.md) | Review of that plan against the code: corrections, gaps in the Pull redesign, suggested release split |
 
 ### Screenshots

@@ -1,6 +1,6 @@
 FLint __VERSION__: peer-to-peer collaboration for FL Studio (Windows and macOS).
 
-> **This is a beta.** It has passed automated tests on Windows and macOS but has had little testing inside FL Studio yet. Please report anything that goes wrong (with the daemon log: FLint plugin → Settings → **Open Log Folder**) at https://github.com/__REPO__/issues.
+> **This is a beta.** It passes automated tests on Windows and macOS and has had a first round of testing inside FL Studio on both, but expect rough edges. Please report anything that goes wrong (with the daemon log: FLint plugin → Settings → **Open Log Folder**) at https://github.com/__REPO__/issues.
 
 ## Install
 
