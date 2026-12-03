@@ -288,8 +288,14 @@ FLintAudioProcessorEditor::FLintAudioProcessorEditor (FLintAudioProcessor& p)
           [this] (const SnapshotInfo& snap)
           {
               explicitParentId = (explicitParentId == snap.id) ? juce::String() : snap.id;
-              updateTimelineView();
-              resized();
+              // Rebuilding the timeline deletes the card whose button is still handling this
+              // click, so do it after the click returns.
+              juce::MessageManager::callAsync ([sp = safeThis]
+              {
+                  if (sp == nullptr) return;
+                  sp->updateTimelineView();
+                  sp->resized();
+              });
           },
           [this] (const SnapshotInfo& snap, float seekNorm, bool fromPlayBtn)
           {
@@ -329,6 +335,8 @@ FLintAudioProcessorEditor::FLintAudioProcessorEditor (FLintAudioProcessor& p)
     {
         audioProcessor.unbindSession();
         sessionState.reset();
+        clearActiveJob();
+        downloadStatus.clear();
         explicitParentId.clear();
         unpushedDiffLines.clear();
         foreignBannerDismissed = false;
@@ -376,6 +384,7 @@ FLintAudioProcessorEditor::FLintAudioProcessorEditor (FLintAudioProcessor& p)
     foreignDismissBtn.onClick = [this]()
     {
         audioProcessor.unbindSession();
+        clearActiveJob();
         foreignBannerDismissed = false;
         updateHeaderAndVisibility();
     };
@@ -782,10 +791,15 @@ void FLintAudioProcessorEditor::daemonConnectionChanged (DaemonClient::Connectio
 {
     connState  = state;
     connDetail = detail;
+    if (state != DaemonClient::ConnectionState::Connected)
+        downloadStatus.clear(); // its "finished" event can't arrive while disconnected
     updateHeaderAndVisibility();
 
     if (state == DaemonClient::ConnectionState::Connected)
+    {
         refreshAllFromDaemon();
+        recheckActiveJob();
+    }
 }
 
 void FLintAudioProcessorEditor::daemonEventReceived (const DaemonEvent& event)
@@ -871,93 +885,175 @@ void FLintAudioProcessorEditor::daemonEventReceived (const DaemonEvent& event)
             break;
 
         case DaemonEvent::Type::EventsDropped:
+            downloadStatus.clear();
             refreshAllFromDaemon();
+            recheckActiveJob(); // its "finished" event may have been among the dropped ones
             break;
 
         case DaemonEvent::Type::JobUpdated:
-            if (event.job.has_value() && event.job->jobId == activeJobId)
-            {
-                const auto& job = *event.job;
-                if (job.status == "succeeded")
-                {
-                    activeJobId.clear();
-                    if (job.kind == "push" && job.pushResult.has_value())
-                    {
-                        const auto& pr = *job.pushResult;
-                        unpushedDiffLines.clear();
-                        unpushedBanner.lines.clear();
-                        unpushedBanner.setVisible (false);
-                        explicitParentId.clear();
-                        if (audioProcessor.getCaptureEngine().getState() == AudioCaptureEngine::State::Ready)
-                        {
-                            if (audioProcessor.getAuditionPlayer().getStatus().snapshotId == "__local_capture__")
-                                audioProcessor.getAuditionPlayer().stop();
-                            audioProcessor.getCaptureEngine().clear();
-                            updateCaptureUiState();
-                        }
-                        if (pr.divergedFromLatest)
-                        {
-                            setToast ("Parallel branch created — someone pushed while you worked on an older base. Use 'Continue from here' on any version to choose which branch continues.",
-                                      palette::branchCyan);
-                        }
-                        else
-                        {
-                            juce::String msg = "Pushed #" + pr.snapshot.id.substring (0, 8)
-                                               + " (" + juce::String (pr.newBlobs) + " new, "
-                                               + juce::String (pr.reusedBlobs) + " reused)";
-                            if (! pr.missingSamples.isEmpty())
-                                msg << "  •  " << pr.missingSamples.size() << " sample(s) missing";
-                            setToast (msg, pr.missingSamples.isEmpty() ? palette::online : palette::warning);
-                        }
-                        refreshSessionState();
-                    }
-                    else if (job.kind == "pull" && job.pullResult.has_value())
-                    {
-                        const auto& pull = *job.pullResult;
-                        lastPulledFlpPath = pull.flpPath;
-                        lastPulledDir     = pull.outputDir;
-
-                        if (pendingContinueOnPull && pull.flpPath.isNotEmpty())
-                        {
-                            pendingContinueOnPull = false;
-                            audioProcessor.updateBoundFlpPath (pull.flpPath);
-                            flpPathEditor.setText (pull.flpPath, false);
-                            explicitParentId.clear();
-                        }
-
-                        juce::String msg = "Pulled #" + pull.snapshot.id.substring (0, 8)
-                                           + " (" + juce::String (pull.filesWritten) + " files, "
-                                           + juce::String (pull.rewrittenSamplePaths) + " sample paths rewritten)";
-                        setToast (msg, palette::online, true);
-                        updateTimelineView();
-                    }
-                    else if (job.kind == "sync" && job.syncResult.has_value())
-                    {
-                        const auto& sr = *job.syncResult;
-                        juce::String msg = "Synced: " + juce::String (sr.downloaded) + " downloaded, "
-                                           + juce::String (sr.alreadyLocal) + " already local";
-                        if (! sr.unavailable.isEmpty())
-                            msg << " (" << sr.unavailable.size() << " unavailable — peer offline)";
-                        setToast (msg, sr.unavailable.isEmpty() ? palette::online : palette::warning);
-                    }
-                    else if (job.kind == "join")
-                    {
-                        setToast ("Joined session (" + juce::String (job.joinSnapshotsSynced) + " version(s) synced)", palette::online);
-                        refreshSessionsList();
-                        refreshSessionState();
-                    }
-                }
-                else if (job.status == "failed")
-                {
-                    activeJobId.clear();
-                    pendingContinueOnPull = false;
-                    setToast (job.kind.toUpperCase() + " failed: " + job.error.message, palette::danger);
-                }
-            }
+            if (event.job.has_value())
+                handleJobFinished (*event.job);
             break;
 
         default:
             break;
+    }
+}
+
+// =============================================================================
+// Jobs (push / pull / sync / join run in the daemon and report back by job id)
+// =============================================================================
+
+bool FLintAudioProcessorEditor::isJobBusy() const
+{
+    return jobRequestPending || activeJobId.isNotEmpty();
+}
+
+void FLintAudioProcessorEditor::beginJobRequest()
+{
+    jobRequestPending = true;
+    updateJobUiState();
+}
+
+void FLintAudioProcessorEditor::jobRequestFailed()
+{
+    jobRequestPending = false;
+    pendingContinueOnPull = false;
+    updateJobUiState();
+}
+
+void FLintAudioProcessorEditor::setActiveJob (const juce::String& jobId)
+{
+    jobRequestPending = false;
+    activeJobId = jobId;
+    updateJobUiState();
+    // The daemon starts the job before it answers with the id, so a fast job can finish (and
+    // send its event) before we know which id to listen for. Ask once to catch that case.
+    recheckActiveJob();
+}
+
+void FLintAudioProcessorEditor::recheckActiveJob()
+{
+    if (activeJobId.isEmpty())
+        return;
+
+    audioProcessor.getDaemonClient().getJob (activeJobId, [sp = safeThis, id = activeJobId] (DaemonClient::Result<JobInfo> res)
+    {
+        if (sp == nullptr || sp->activeJobId != id)
+            return;
+        if (res.ok)
+        {
+            sp->handleJobFinished (res.value);
+        }
+        else if (res.error.code == "not_found")
+        {
+            // The daemon restarted and forgot the job: stop waiting for it.
+            sp->clearActiveJob();
+            sp->setToast ("FLint restarted while a job was running. Check the timeline and try again if needed.",
+                          palette::warning);
+        }
+    });
+}
+
+void FLintAudioProcessorEditor::clearActiveJob()
+{
+    activeJobId.clear();
+    jobRequestPending = false;
+    pendingContinueOnPull = false;
+    updateJobUiState();
+}
+
+void FLintAudioProcessorEditor::updateJobUiState()
+{
+    const bool connected = (connState == DaemonClient::ConnectionState::Connected);
+    const bool writable  = ! sessionState.has_value() || sessionState->session.writable;
+    const bool idle      = ! isJobBusy();
+
+    pushBtn.setEnabled (connected && writable && idle);
+    syncLatestBtn.setEnabled (connected && idle);
+    syncAllBtn.setEnabled (connected && idle);
+    timelineList.setActionsEnabled (connected && idle);
+}
+
+void FLintAudioProcessorEditor::handleJobFinished (const JobInfo& job)
+{
+    if (job.jobId.isEmpty() || job.jobId != activeJobId || job.status == "running")
+        return;
+
+    const bool continueOnPull = pendingContinueOnPull;
+    clearActiveJob();
+
+    if (job.status == "failed")
+    {
+        setToast (job.kind.toUpperCase() + " failed: " + job.error.message, palette::danger);
+        return;
+    }
+    if (job.status != "succeeded")
+        return;
+
+    if (job.kind == "push" && job.pushResult.has_value())
+    {
+        const auto& pr = *job.pushResult;
+        unpushedDiffLines.clear();
+        unpushedBanner.lines.clear();
+        unpushedBanner.setVisible (false);
+        explicitParentId.clear();
+        if (audioProcessor.getCaptureEngine().getState() == AudioCaptureEngine::State::Ready)
+        {
+            if (audioProcessor.getAuditionPlayer().getStatus().snapshotId == "__local_capture__")
+                audioProcessor.getAuditionPlayer().stop();
+            audioProcessor.getCaptureEngine().clear();
+            updateCaptureUiState();
+        }
+        if (pr.divergedFromLatest)
+        {
+            setToast ("Parallel branch created: someone pushed while you worked on an older base. Use 'Continue from here' on any version to choose which branch continues.",
+                      palette::branchCyan);
+        }
+        else
+        {
+            juce::String msg = "Pushed #" + pr.snapshot.id.substring (0, 8)
+                               + " (" + juce::String (pr.newBlobs) + " new, "
+                               + juce::String (pr.reusedBlobs) + " reused)";
+            if (! pr.missingSamples.isEmpty())
+                msg << text::spacedBullet << pr.missingSamples.size() << " sample(s) missing";
+            setToast (msg, pr.missingSamples.isEmpty() ? palette::online : palette::warning);
+        }
+        refreshSessionState();
+    }
+    else if (job.kind == "pull" && job.pullResult.has_value())
+    {
+        const auto& pull = *job.pullResult;
+        lastPulledFlpPath = pull.flpPath;
+        lastPulledDir     = pull.outputDir;
+
+        if (continueOnPull && pull.flpPath.isNotEmpty())
+        {
+            audioProcessor.updateBoundFlpPath (pull.flpPath);
+            flpPathEditor.setText (pull.flpPath, false);
+            explicitParentId.clear();
+        }
+
+        juce::String msg = "Pulled #" + pull.snapshot.id.substring (0, 8)
+                           + " (" + juce::String (pull.filesWritten) + " files, "
+                           + juce::String (pull.rewrittenSamplePaths) + " sample paths rewritten)";
+        setToast (msg, palette::online, true);
+        updateTimelineView();
+    }
+    else if (job.kind == "sync" && job.syncResult.has_value())
+    {
+        const auto& sr = *job.syncResult;
+        juce::String msg = "Synced: " + juce::String (sr.downloaded) + " downloaded, "
+                           + juce::String (sr.alreadyLocal) + " already local";
+        if (! sr.unavailable.isEmpty())
+            msg << " (" << sr.unavailable.size() << " unavailable, peer offline)";
+        setToast (msg, sr.unavailable.isEmpty() ? palette::online : palette::warning);
+    }
+    else if (job.kind == "join")
+    {
+        setToast ("Joined session (" + juce::String (job.joinSnapshotsSynced) + " version(s) synced)", palette::online);
+        refreshSessionsList();
+        refreshSessionState();
     }
 }
 
@@ -1117,9 +1213,8 @@ void FLintAudioProcessorEditor::handleJoinSession()
             sp->setToast ("Join failed: " + err.message, palette::danger);
             return;
         }
-        sp->activeJobId   = jid;
-        sp->activeJobKind = "join";
         sp->audioProcessor.bindSession (sid, {}, outDir);
+        sp->setActiveJob (jid);
         sp->foreignBannerDismissed = false;
         sp->setToast ("Joining session... waiting for initial sync", palette::accent);
         sp->refreshAllFromDaemon();
@@ -1143,7 +1238,7 @@ void FLintAudioProcessorEditor::handleBindExistingSession()
 void FLintAudioProcessorEditor::handlePush()
 {
     auto binding = audioProcessor.getLocalBinding();
-    if (! binding.has_value())
+    if (! binding.has_value() || isJobBusy())
         return;
 
     auto flpPath = flpPathEditor.getText().trim();
@@ -1165,6 +1260,7 @@ void FLintAudioProcessorEditor::handlePush()
     }
 
     setToast (previewPath.isNotEmpty() ? "Pushing snapshot with audio preview..." : "Pushing project snapshot...", palette::accent);
+    beginJobRequest();
     audioProcessor.getDaemonClient().pushSession (binding->sessionId, flpPath, note, explicitParentId,
                                                   previewPath, previewPeaks,
                                                   [sp = safeThis] (DaemonClient::Result<juce::String> res)
@@ -1172,56 +1268,57 @@ void FLintAudioProcessorEditor::handlePush()
         if (sp == nullptr) return;
         if (! res.ok)
         {
+            sp->jobRequestFailed();
             sp->setToast ("Push failed: " + res.error.message, palette::danger);
             return;
         }
-        sp->activeJobId   = res.value;
-        sp->activeJobKind = "push";
         sp->pushNoteEditor.clear();
+        sp->setActiveJob (res.value);
     });
 }
 
 void FLintAudioProcessorEditor::handlePull (const SnapshotInfo& snap, bool continueFromHere)
 {
     auto binding = audioProcessor.getLocalBinding();
-    if (! binding.has_value())
-        return;
+    if (! binding.has_value() || isJobBusy())
+        return; // one job at a time: a double click must not start a second pull
 
     pendingContinueOnPull = continueFromHere;
     setToast ("Pulling #" + snap.id.substring (0, 8) + " (downloading any missing samples)...", palette::accent);
+    beginJobRequest();
     audioProcessor.getDaemonClient().pullSession (binding->sessionId, snap.id, binding->pullOutDir, true,
                                                   [sp = safeThis] (DaemonClient::Result<juce::String> res)
     {
         if (sp == nullptr) return;
         if (! res.ok)
         {
-            sp->pendingContinueOnPull = false;
+            sp->jobRequestFailed();
             sp->setToast ("Pull failed: " + res.error.message, palette::danger);
             return;
         }
-        sp->activeJobId   = res.value;
-        sp->activeJobKind = "pull";
+        sp->setActiveJob (res.value);
     });
 }
 
 void FLintAudioProcessorEditor::handleSync (bool all)
 {
     auto binding = audioProcessor.getLocalBinding();
-    if (! binding.has_value())
+    if (! binding.has_value() || isJobBusy())
         return;
 
     setToast (all ? "Syncing all snapshot files..." : "Syncing latest snapshot files...", palette::accent);
+    beginJobRequest();
     audioProcessor.getDaemonClient().syncSession (binding->sessionId, all,
                                                   [sp = safeThis] (DaemonClient::Result<juce::String> res)
     {
         if (sp == nullptr) return;
         if (! res.ok)
         {
+            sp->jobRequestFailed();
             sp->setToast ("Sync failed: " + res.error.message, palette::danger);
             return;
         }
-        sp->activeJobId   = res.value;
-        sp->activeJobKind = "sync";
+        sp->setActiveJob (res.value);
     });
 }
 
@@ -1528,9 +1625,9 @@ void FLintAudioProcessorEditor::updateHeaderAndVisibility()
         if (! flpPathEditor.hasKeyboardFocus (true))
             flpPathEditor.setText (binding->flpPath, false);
         bool writable = ! sessionState.has_value() || sessionState->session.writable;
-        pushBtn.setEnabled (connected && writable);
         rotateBtn.setEnabled (connected && writable);
     }
+    updateJobUiState();
 
     createSubmitBtn.setEnabled (connected);
     joinSubmitBtn.setEnabled (connected);

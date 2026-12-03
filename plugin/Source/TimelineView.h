@@ -193,6 +193,7 @@ public:
         for (size_t i = 0; i < rows.size(); ++i)
         {
             auto* card = new SnapshotCard (rows[i], canWrite, callbacks);
+            card->setActionsEnabled (actionsEnabled);
             addAndMakeVisible (card);
             rowComponents.add (card);
         }
@@ -201,6 +202,15 @@ public:
         updateHeightForWidth (juce::jmax (380, getWidth()));
         resized();
         repaint();
+    }
+
+    /** Disable Pull / Continue from here on every card while a job runs (or the daemon is away),
+        so a double click can't start a second pull. */
+    void setActionsEnabled (bool enabled)
+    {
+        actionsEnabled = enabled;
+        for (auto* card : rowComponents)
+            card->setActionsEnabled (enabled);
     }
 
     void updateAuditionPlayback (const juce::String& activeSnapshotId, bool playing, bool loading, float normPos)
@@ -409,6 +419,12 @@ private:
             }
         }
 
+        void setActionsEnabled (bool enabled)
+        {
+            pullBtn.setEnabled (enabled);
+            continueBtn.setEnabled (enabled);
+        }
+
         void updateAuditionState (const juce::String& activeSnapshotId, bool playing, bool loading, float normPos)
         {
             if (! data.snapshot.hasPreview)
@@ -558,6 +574,7 @@ private:
     juce::String activeBaseId;
     juce::String selectedParentId;
     bool canWrite = true;
+    bool actionsEnabled = true;
 
     juce::String auditionSnapshotId;
     bool auditionPlaying = false;

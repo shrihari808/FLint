@@ -34,6 +34,16 @@ namespace palette
     inline const juce::Colour textMuted     { 0xff64748b };
 }
 
+/** Non-ASCII UI glyphs. Keep every other string literal plain ASCII: juce::String's
+    `const char*` constructor reads bytes as ASCII, so a raw UTF-8 literal turns into
+    mojibake (beta.1 bug #3). CI rejects non-ASCII characters in plugin string literals. */
+namespace text
+{
+    inline const juce::String bullet       { juce::CharPointer_UTF8 ("\xe2\x80\xa2") };       // "*"
+    inline const juce::String spacedBullet { juce::CharPointer_UTF8 ("  \xe2\x80\xa2  ") };   // "  *  "
+    inline const juce::String dot          { juce::CharPointer_UTF8 (" \xc2\xb7 ") };         // " . "
+}
+
 class FLintLookAndFeel : public juce::LookAndFeel_V4
 {
 public:

@@ -62,6 +62,16 @@ private:
     void handleAuditionCapturedPreview (float seekNorm);
     void updateCaptureUiState();
 
+    // Job tracking: one push / pull / sync / join at a time per editor
+    bool isJobBusy() const;
+    void beginJobRequest();
+    void jobRequestFailed();
+    void setActiveJob (const juce::String& jobId);
+    void recheckActiveJob();
+    void clearActiveJob();
+    void updateJobUiState();
+    void handleJobFinished (const flint::JobInfo& job);
+
     void updateHeaderAndVisibility();
     void updateTimelineView();
     void updateCompatibilityView();
@@ -135,8 +145,8 @@ private:
     juce::String explicitParentId;
 
     // Job tracking
-    juce::String activeJobId;
-    juce::String activeJobKind;
+    juce::String activeJobId;          // job the daemon is running for us, until it finishes
+    bool jobRequestPending = false;    // request sent, job id not back yet
     bool pendingContinueOnPull = false;
 
     // Toast / Post-pull action state
