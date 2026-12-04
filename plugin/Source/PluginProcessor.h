@@ -111,6 +111,10 @@ private:
         daemon does, copy the daemon's binding into the cache. */
     void adoptBindingFromDaemon();
 
+    /** Set when FL Studio loads the project (setStateInformation). The next registration
+        tells the daemon, which clears a "reload required" left by a pull or restore. */
+    std::atomic<bool> projectJustOpened { false };
+
     std::shared_ptr<std::atomic<bool>> aliveFlag = std::make_shared<std::atomic<bool>> (true);
 
     struct TransportAtomics

@@ -230,6 +230,7 @@ void FLintAudioProcessor::setStateInformation (const void* data, int sizeInBytes
     }
 
     // Project reopened: make sure the daemon watches it (or learn the binding from the daemon).
+    projectJustOpened.store (true);
     registerBindingWithDaemon();
     adoptBindingFromDaemon();
     sendChangeMessage();
@@ -353,7 +354,8 @@ void FLintAudioProcessor::registerBindingWithDaemon()
     if (daemonClient->getConnectionState() != flint::DaemonClient::ConnectionState::Connected)
         return;
 
-    daemonClient->putBinding (binding->bindingId, binding->sessionId, binding->flpPath,
+    const bool opened = projectJustOpened.exchange (false);
+    daemonClient->putBinding (binding->bindingId, binding->sessionId, binding->flpPath, opened,
                               [] (flint::DaemonClient::Result<flint::ProjectStatus> res)
     {
         if (! res.ok)
@@ -383,6 +385,8 @@ void FLintAudioProcessor::adoptBindingFromDaemon()
         b.sessionId = res.value.sessionId;
         b.flpPath   = res.value.flpPath;
         flint::LocalBindingsStore::save (b);
+        if (projectJustOpened.load())
+            registerBindingWithDaemon(); // a pulled project FLint auto-bound: report it opened
         sendChangeMessage();
     });
 }

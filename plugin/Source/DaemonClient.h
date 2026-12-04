@@ -90,9 +90,12 @@ public:
                       const juce::String& fileName,
                       std::function<void (Result<juce::String /*localPath*/>)> cb);
 
+    /** `bindingId` empty: copy mode (a new folder under `outDir`). Otherwise a working-copy
+        pull into that binding's project; `outDir` is then the folder for a first checkout. */
     void pullSession (const juce::String& sessionId,
                       const juce::String& snapshotId,
                       const juce::String& outDir,
+                      const juce::String& bindingId,
                       bool rewriteSamplePaths,
                       std::function<void (Result<juce::String /*jobId*/>)> cb);
 
@@ -118,12 +121,23 @@ public:
     // Project bindings (ARCHITECTURE.md §5.4). The daemon watches a bound .flp and sends
     // `flp_modified_on_disk` after each save. `getBinding` answers 404 (res.statusCode) when
     // this computer has no binding with that ID.
+    /** `projectOpened`: FL Studio has just loaded the project (clears a pending reload). */
     void putBinding (const juce::String& bindingId,
                      const juce::String& sessionId,
                      const juce::String& flpPath,
+                     bool projectOpened,
                      std::function<void (Result<ProjectStatus>)> cb);
     void getBinding (const juce::String& bindingId, std::function<void (Result<ProjectStatus>)> cb);
     void deleteBinding (const juce::String& bindingId, std::function<void (Result<bool>)> cb);
+    void listBindings (std::function<void (Result<std::vector<BindingInfo>>)> cb);
+
+    // Working copy (daemon feature "working_copy_pull").
+    void listBackups (const juce::String& bindingId, std::function<void (Result<std::vector<BackupInfo>>)> cb);
+    void restoreBackup (const juce::String& bindingId, const juce::String& backupId,
+                        std::function<void (Result<ProjectStatus>)> cb);
+    /** `action`: "keep_local" (keep what FL Studio saved over a pull) or "dismiss". */
+    void setReloadState (const juce::String& bindingId, const juce::String& action,
+                         std::function<void (Result<ProjectStatus>)> cb);
 
     // Daemon settings for this computer (start at login, automatic pruning, log folder).
     void getSettings (std::function<void (Result<DaemonSettings>)> cb);
@@ -155,18 +169,28 @@ private:
         DaemonClient& owner;
     };
 
+    /** Two lanes: requests that can take long (a blob downloaded from a peer, a rotate, the
+        full session state) run on their own thread so quick ones (jobs, bindings) never wait. */
     class HttpWorkerThread : public juce::Thread
     {
     public:
-        explicit HttpWorkerThread (DaemonClient& o) : juce::Thread ("FLintDaemonHTTP"), owner (o) {}
-        void run() override { owner.runHttpWorker(); }
+        HttpWorkerThread (DaemonClient& o, bool slowLane)
+            : juce::Thread (slowLane ? "FLintDaemonHTTPSlow" : "FLintDaemonHTTP"), owner (o), slow (slowLane) {}
+        void run() override { owner.runHttpWorker (*this, slow); }
     private:
         DaemonClient& owner;
+        bool slow;
     };
 
     void runEventLoop();
-    void runHttpWorker();
-    void enqueueHttp (std::function<void()> task);
+    void runHttpWorker (juce::Thread& thread, bool slow);
+    void enqueueHttp (std::function<void()> task, bool slow = false);
+
+    /** One JSON request on the HTTP lanes; `parse` turns a 2xx body into the result. */
+    template <typename T>
+    void requestJson (const juce::String& method, const juce::String& path, const juce::String& body,
+                      std::function<T (const juce::var&)> parse, std::function<void (Result<T>)> cb,
+                      int timeoutMs = 8000, bool slow = false);
 
     std::optional<DaemonInfo> readDaemonInfoFile() const;
     bool tryAutoLaunchDaemon();
@@ -200,9 +224,11 @@ private:
 
     juce::CriticalSection queueLock;
     std::deque<PendingTask> httpQueue;
+    std::deque<PendingTask> slowHttpQueue;
 
     EventLoopThread eventThread { *this };
-    HttpWorkerThread httpThread { *this };
+    HttpWorkerThread httpThread { *this, false };
+    HttpWorkerThread slowHttpThread { *this, true };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (DaemonClient)
 };

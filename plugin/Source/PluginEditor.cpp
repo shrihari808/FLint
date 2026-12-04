@@ -1332,7 +1332,7 @@ void FLintAudioProcessorEditor::handlePull (const SnapshotInfo& snap, bool conti
     pendingContinueOnPull = continueFromHere;
     setToast ("Pulling #" + snap.id.substring (0, 8) + " (downloading any missing samples)...", palette::accent);
     beginJobRequest();
-    audioProcessor.getDaemonClient().pullSession (binding->sessionId, snap.id, binding->pullOutDir, true,
+    audioProcessor.getDaemonClient().pullSession (binding->sessionId, snap.id, binding->pullOutDir, {}, true,
                                                   [sp = safeThis] (DaemonClient::Result<juce::String> res)
     {
         if (sp == nullptr) return;

@@ -117,6 +117,9 @@ struct HealthInfo
     int apiVersion = 0;
     juce::String nodeId;
     int64_t uptimeSecs = 0;
+    juce::StringArray features;   // optional daemon features, e.g. "working_copy_pull"
+
+    bool hasFeature (const juce::String& name) const { return features.contains (name); }
 
     static HealthInfo fromVar (const juce::var& v)
     {
@@ -127,10 +130,99 @@ struct HealthInfo
             h.apiVersion    = (int) obj->getProperty ("api_version");
             h.nodeId        = obj->getProperty ("node_id").toString();
             h.uptimeSecs    = (int64_t) obj->getProperty ("uptime_secs");
+            if (auto* arr = obj->getProperty ("features").getArray())
+                for (const auto& f : *arr)
+                    h.features.add (f.toString());
         }
         return h;
     }
 };
+
+/** Reads an optional JSON string (null or missing -> empty). */
+inline juce::String optString (const juce::var& v)
+{
+    return (v.isVoid() || v.isUndefined()) ? juce::String() : v.toString();
+}
+
+/** The project file was replaced on disk (pull or restore) and FL Studio has not reopened it. */
+struct PendingReloadInfo
+{
+    bool active = false;
+    juce::String snapshotId;   // version now on disk (may be empty after a restore)
+    juce::String backupId;     // backup of the file that was replaced (empty on a first checkout)
+    juce::String reason;       // "pull" or "restore"
+
+    static PendingReloadInfo fromVar (const juce::var& v)
+    {
+        PendingReloadInfo p;
+        if (auto* obj = v.getDynamicObject())
+        {
+            p.active     = true;
+            p.snapshotId = optString (obj->getProperty ("snapshot_id"));
+            p.backupId   = optString (obj->getProperty ("backup_id"));
+            p.reason     = obj->getProperty ("reason").toString();
+        }
+        return p;
+    }
+};
+
+/** One entry of `GET /bindings/{id}/backups` (newest first). */
+struct BackupInfo
+{
+    juce::String backupId;        // unix milliseconds
+    juce::String flpName;
+    juce::String baseSnapshotId;
+    juce::String reason;          // "pull" or "restore"
+    juce::String replacedBy;      // snapshot (pull) or backup (restore) that replaced the file
+    int64_t size = 0;
+
+    int64_t createdAtMs() const { return backupId.getLargeIntValue(); }
+
+    static BackupInfo fromVar (const juce::var& v)
+    {
+        BackupInfo b;
+        if (auto* obj = v.getDynamicObject())
+        {
+            b.backupId       = obj->getProperty ("backup_id").toString();
+            b.flpName        = obj->getProperty ("flp_name").toString();
+            b.baseSnapshotId = optString (obj->getProperty ("base_snapshot_id"));
+            b.reason         = obj->getProperty ("reason").toString();
+            b.replacedBy     = optString (obj->getProperty ("replaced_by"));
+            b.size           = (int64_t) obj->getProperty ("size");
+        }
+        return b;
+    }
+};
+
+/** One entry of `GET /bindings`. */
+struct BindingInfo
+{
+    juce::String bindingId;
+    juce::String sessionId;
+    juce::String flpPath;
+    int64_t updatedAt = 0;
+
+    static BindingInfo fromVar (const juce::var& v)
+    {
+        BindingInfo b;
+        if (auto* obj = v.getDynamicObject())
+        {
+            b.bindingId = obj->getProperty ("binding_id").toString();
+            b.sessionId = obj->getProperty ("session_id").toString();
+            b.flpPath   = obj->getProperty ("flp_path").toString();
+            b.updatedAt = (int64_t) obj->getProperty ("updated_at");
+        }
+        return b;
+    }
+};
+
+/** `flint_instances` in a manifest or pull result: unknown when missing (older daemons). */
+inline std::optional<bool> flintSavedFrom (const juce::var& instances)
+{
+    if (auto* arr = instances.getArray())
+        return ! arr->isEmpty();
+    return std::nullopt;
+}
 
 struct ApiError
 {
@@ -187,6 +279,9 @@ struct ProjectStatus
     bool unpushedKnown = false;       // false when the daemon couldn't compute the diff (see error)
     juce::StringArray unpushedChanges; // empty + unpushedKnown: nothing to push
     juce::String error;
+    PendingReloadInfo reloadRequired;  // FLint replaced the file; FL Studio must reopen it
+    std::optional<bool> flintSaved;    // FLint is saved in the .flp (unknown: older daemon)
+    juce::String latestAuthor;         // who pushed latestSnapshotId
 
     static ProjectStatus fromVar (const juce::var& v)
     {
@@ -213,6 +308,11 @@ struct ProjectStatus
             }
             auto err = obj->getProperty ("error");
             s.error = err.isVoid() ? juce::String() : err.toString();
+            s.reloadRequired = PendingReloadInfo::fromVar (obj->getProperty ("reload_required"));
+            auto saved = obj->getProperty ("flint_saved");
+            if (saved.isBool())
+                s.flintSaved = (bool) saved;
+            s.latestAuthor = optString (obj->getProperty ("latest_author"));
         }
         return s;
     }
@@ -388,6 +488,7 @@ struct SnapshotInfo
     bool hasPreview = false;
     juce::String previewAudioBlob;
     std::vector<float> previewPeaks;
+    std::optional<bool> flintSaved;   // FLint saved in this version (unknown: pushed by an older daemon)
 
     static SnapshotInfo fromVar (const juce::var& v)
     {
@@ -423,8 +524,9 @@ struct SnapshotInfo
 
             if (auto* manifest = obj->getProperty ("manifest").getDynamicObject())
             {
-                s.bpm       = (double) manifest->getProperty ("bpm");
-                s.flVersion = manifest->getProperty ("fl_version").toString();
+                s.bpm        = (double) manifest->getProperty ("bpm");
+                s.flVersion  = manifest->getProperty ("fl_version").toString();
+                s.flintSaved = flintSavedFrom (manifest->getProperty ("flint_instances"));
             }
 
             if (auto* assets = obj->getProperty ("assets").getDynamicObject())
@@ -524,6 +626,10 @@ struct PullResult
     int downloadedBlobs = 0;
     int rewrittenSamplePaths = 0;
     juce::String originalFlpPath;
+    bool inPlace = false;              // replaced the bound project (working-copy pull)
+    juce::String backupId;             // backup of the replaced file
+    int reusedLocalSamples = 0;
+    std::optional<bool> flintSaved;    // FLint saved in the pulled .flp
 
     static PullResult fromVar (const juce::var& v)
     {
@@ -536,7 +642,11 @@ struct PullResult
             r.filesWritten         = (int) obj->getProperty ("files_written");
             r.downloadedBlobs      = (int) obj->getProperty ("downloaded_blobs");
             r.rewrittenSamplePaths = (int) obj->getProperty ("rewritten_sample_paths");
-            r.originalFlpPath      = obj->getProperty ("original_flp_path").toString();
+            r.originalFlpPath      = optString (obj->getProperty ("original_flp_path"));
+            r.inPlace              = (bool) obj->getProperty ("in_place");
+            r.backupId             = optString (obj->getProperty ("backup_id"));
+            r.reusedLocalSamples   = (int) obj->getProperty ("reused_local_samples");
+            r.flintSaved           = flintSavedFrom (obj->getProperty ("flint_instances"));
         }
         return r;
     }
@@ -669,7 +779,9 @@ struct DaemonEvent
         FlpModifiedOnDisk,
         JobUpdated,
         SessionsChanged,
-        EventsDropped
+        EventsDropped,
+        PullOverwritten,
+        ProjectCopyDetected
     };
 
     Type type = Type::Unknown;
@@ -689,6 +801,8 @@ struct DaemonEvent
     bool finished = false;           // sync_progress
     std::optional<JobInfo> job;
     int64_t droppedCount = 0;
+    juce::String restoreBackupId;    // pull_overwritten after a restore
+    juce::String copyFlpPath;        // project_copy_detected (flpPath = the bound file)
 
     static DaemonEvent fromVar (const juce::var& v)
     {
@@ -759,6 +873,23 @@ struct DaemonEvent
         {
             ev.type         = Type::EventsDropped;
             ev.droppedCount = (int64_t) obj->getProperty ("count");
+        }
+        else if (typeStr == "pull_overwritten")
+        {
+            ev.type            = Type::PullOverwritten;
+            ev.sessionId       = obj->getProperty ("session_id").toString();
+            ev.bindingId       = obj->getProperty ("binding_id").toString();
+            ev.snapshotId      = optString (obj->getProperty ("snapshot_id"));
+            ev.restoreBackupId = optString (obj->getProperty ("restore_backup_id"));
+            ev.flpPath         = obj->getProperty ("flp_path").toString();
+        }
+        else if (typeStr == "project_copy_detected")
+        {
+            ev.type        = Type::ProjectCopyDetected;
+            ev.sessionId   = obj->getProperty ("session_id").toString();
+            ev.bindingId   = obj->getProperty ("binding_id").toString();
+            ev.flpPath     = obj->getProperty ("bound_flp").toString();
+            ev.copyFlpPath = obj->getProperty ("copy_flp").toString();
         }
         return ev;
     }

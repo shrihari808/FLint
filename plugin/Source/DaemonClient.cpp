@@ -211,6 +211,7 @@ DaemonClient::DaemonClient()
 {
     eventThread.startThread();
     httpThread.startThread();
+    slowHttpThread.startThread();
 }
 
 DaemonClient::~DaemonClient()
@@ -218,10 +219,13 @@ DaemonClient::~DaemonClient()
     aliveFlag->store (false);
     eventThread.signalThreadShouldExit();
     httpThread.signalThreadShouldExit();
+    slowHttpThread.signalThreadShouldExit();
     eventThread.notify();
     httpThread.notify();
+    slowHttpThread.notify();
     eventThread.stopThread (2500);
     httpThread.stopThread (2500);
+    slowHttpThread.stopThread (2500);
 }
 
 void DaemonClient::addListener (Listener* l)
@@ -835,27 +839,28 @@ DaemonClient::HttpResponse DaemonClient::performHttpRequest (const DaemonInfo& i
 // HTTP Worker Thread & Typed REST Methods
 // =============================================================================
 
-void DaemonClient::enqueueHttp (std::function<void()> task)
+void DaemonClient::enqueueHttp (std::function<void()> task, bool slow)
 {
     {
         const juce::ScopedLock sl (queueLock);
-        httpQueue.push_back ({ std::move (task) });
+        (slow ? slowHttpQueue : httpQueue).push_back ({ std::move (task) });
     }
-    httpThread.notify();
+    (slow ? slowHttpThread : httpThread).notify();
 }
 
-void DaemonClient::runHttpWorker()
+void DaemonClient::runHttpWorker (juce::Thread& thread, bool slow)
 {
-    while (! httpThread.threadShouldExit())
+    while (! thread.threadShouldExit())
     {
         PendingTask task;
         bool hasTask = false;
         {
             const juce::ScopedLock sl (queueLock);
-            if (! httpQueue.empty())
+            auto& queue = slow ? slowHttpQueue : httpQueue;
+            if (! queue.empty())
             {
-                task = std::move (httpQueue.front());
-                httpQueue.pop_front();
+                task = std::move (queue.front());
+                queue.pop_front();
                 hasTask = true;
             }
         }
@@ -863,8 +868,37 @@ void DaemonClient::runHttpWorker()
         if (hasTask && task.work)
             task.work();
         else
-            httpThread.wait (200);
+            thread.wait (200);
     }
+}
+
+template <typename T>
+void DaemonClient::requestJson (const juce::String& method, const juce::String& path, const juce::String& body,
+                                std::function<T (const juce::var&)> parse, std::function<void (Result<T>)> cb,
+                                int timeoutMs, bool slow)
+{
+    auto alive = aliveFlag;
+    enqueueHttp ([this, alive, method, path, body, timeoutMs,
+                  parse = std::move (parse), cb = std::move (cb)]() mutable
+    {
+        auto resp = performHttpRequest (getActiveDaemonInfo(), method, path, body, timeoutMs);
+        Result<T> res;
+        res.statusCode = resp.statusCode;
+        if (resp.connected && resp.statusCode >= 200 && resp.statusCode < 300)
+        {
+            res.ok    = true;
+            res.value = parse (juce::JSON::parse (resp.body));
+        }
+        else
+        {
+            res.error = parseApiErrorFromResponse (resp.statusCode, resp.body, resp.transportError);
+        }
+        juce::MessageManager::callAsync ([alive, cb = std::move (cb), res = std::move (res)]() mutable
+        {
+            if (alive->load() && cb)
+                cb (std::move (res));
+        });
+    }, slow);
 }
 
 void DaemonClient::getProfile (std::function<void (Result<ProfileInfo>)> cb)
@@ -1029,7 +1063,7 @@ void DaemonClient::getSessionState (const juce::String& sessionId, std::function
             if (alive->load() && cb)
                 cb (std::move (res));
         });
-    });
+    }, true); // slow lane: the full state can be large
 }
 
 void DaemonClient::pushSession (const juce::String& sessionId,
@@ -1115,23 +1149,26 @@ void DaemonClient::getBlobPath (const juce::String& sessionId,
             if (alive->load() && cb)
                 cb (std::move (res));
         });
-    });
+    }, true); // slow lane: may download from a peer for up to 35 s
 }
 
 void DaemonClient::pullSession (const juce::String& sessionId,
                                 const juce::String& snapshotId,
                                 const juce::String& outDir,
+                                const juce::String& bindingId,
                                 bool rewriteSamplePaths,
                                 std::function<void (Result<juce::String>)> cb)
 {
     auto alive = aliveFlag;
-    enqueueHttp ([this, alive, sessionId, snapshotId, outDir, rewriteSamplePaths, cb = std::move (cb)]() mutable
+    enqueueHttp ([this, alive, sessionId, snapshotId, outDir, bindingId, rewriteSamplePaths, cb = std::move (cb)]() mutable
     {
         auto* body = new juce::DynamicObject();
         if (snapshotId.isNotEmpty())
             body->setProperty ("snapshot_id", snapshotId);
         if (outDir.isNotEmpty())
             body->setProperty ("out_dir", outDir);
+        if (bindingId.isNotEmpty())
+            body->setProperty ("binding_id", bindingId);
         body->setProperty ("rewrite_sample_paths", rewriteSamplePaths);
 
         auto resp = performHttpRequest (getActiveDaemonInfo(), "POST", "/sessions/" + sessionId + "/pull",
@@ -1284,7 +1321,7 @@ void DaemonClient::rotateSession (const juce::String& sessionId,
             if (alive->load() && cb)
                 cb (std::move (res));
         });
-    });
+    }, true); // slow lane
 }
 
 void DaemonClient::getJob (const juce::String& jobId, std::function<void (Result<JobInfo>)> cb)
@@ -1315,14 +1352,17 @@ void DaemonClient::getJob (const juce::String& jobId, std::function<void (Result
 void DaemonClient::putBinding (const juce::String& bindingId,
                                const juce::String& sessionId,
                                const juce::String& flpPath,
+                               bool projectOpened,
                                std::function<void (Result<ProjectStatus>)> cb)
 {
     auto alive = aliveFlag;
-    enqueueHttp ([this, alive, bindingId, sessionId, flpPath, cb = std::move (cb)]() mutable
+    enqueueHttp ([this, alive, bindingId, sessionId, flpPath, projectOpened, cb = std::move (cb)]() mutable
     {
         auto* body = new juce::DynamicObject();
         body->setProperty ("session_id", sessionId);
         body->setProperty ("flp_path", flpPath);
+        if (projectOpened)
+            body->setProperty ("project_opened", true);
         auto resp = performHttpRequest (getActiveDaemonInfo(), "PUT", "/bindings/" + bindingId,
                                         juce::JSON::toString (juce::var (body), true), 10000);
         Result<ProjectStatus> res;
@@ -1425,6 +1465,57 @@ void DaemonClient::putSettings (std::optional<int> autoPruneKeep,
                 cb (std::move (res));
         });
     });
+}
+
+void DaemonClient::listBindings (std::function<void (Result<std::vector<BindingInfo>>)> cb)
+{
+    requestJson<std::vector<BindingInfo>> ("GET", "/bindings", {},
+        [] (const juce::var& v)
+        {
+            std::vector<BindingInfo> out;
+            if (auto* arr = v.getArray())
+                for (const auto& b : *arr)
+                    out.push_back (BindingInfo::fromVar (b));
+            return out;
+        },
+        std::move (cb));
+}
+
+void DaemonClient::listBackups (const juce::String& bindingId,
+                                std::function<void (Result<std::vector<BackupInfo>>)> cb)
+{
+    requestJson<std::vector<BackupInfo>> ("GET", "/bindings/" + bindingId + "/backups", {},
+        [] (const juce::var& v)
+        {
+            std::vector<BackupInfo> out;
+            if (auto* arr = v.getArray())
+                for (const auto& b : *arr)
+                    out.push_back (BackupInfo::fromVar (b));
+            return out;
+        },
+        std::move (cb));
+}
+
+void DaemonClient::restoreBackup (const juce::String& bindingId, const juce::String& backupId,
+                                  std::function<void (Result<ProjectStatus>)> cb)
+{
+    auto* body = new juce::DynamicObject();
+    body->setProperty ("backup_id", backupId);
+    requestJson<ProjectStatus> ("POST", "/bindings/" + bindingId + "/restore",
+                                juce::JSON::toString (juce::var (body), true),
+                                [] (const juce::var& v) { return ProjectStatus::fromVar (v); },
+                                std::move (cb), 15000);
+}
+
+void DaemonClient::setReloadState (const juce::String& bindingId, const juce::String& action,
+                                   std::function<void (Result<ProjectStatus>)> cb)
+{
+    auto* body = new juce::DynamicObject();
+    body->setProperty ("action", action);
+    requestJson<ProjectStatus> ("POST", "/bindings/" + bindingId + "/reload-state",
+                                juce::JSON::toString (juce::var (body), true),
+                                [] (const juce::var& v) { return ProjectStatus::fromVar (v); },
+                                std::move (cb), 10000);
 }
 
 void DaemonClient::deleteBinding (const juce::String& bindingId, std::function<void (Result<bool>)> cb)
