@@ -15,50 +15,50 @@ Names used below: **A** is the person who pushes, **B** is the person who pulls.
 
 ### A1. Version cards
 
-- [ ] Each card has a **Pull** button and, on the right, a small underlined **Open a copy** link. There is no "Continue from here" any more.
-- [ ] Hovering shows what each does: Pull updates your project (backed up first); Open a copy downloads into a separate folder and leaves your project alone.
+- [x] Each card has a **Pull** button and, on the right, a small underlined **Open a copy** link. There is no "Continue from here" any more.
+- [!] Hovering shows what each does: Pull updates your project (backed up first); Open a copy downloads into a separate folder and leaves your project alone. *(Logged as #1: hovering does nothing on Windows.)*
 - [ ] While a pull or push runs, Pull and Open a copy are disabled on every card.
 
 ### A2. Pull updates the open project
 
-- [ ] A pushes a change (for example a new pattern or a BPM change). On B's computer a **New version from A (#...)** banner appears with **Pull latest** and **Not now**. Nothing downloads before B clicks.
-- [ ] B (no unpushed changes) clicks **Pull latest** (or Pull on the card). No dialog. The toast says the project now has that version.
-- [ ] No new folder appears under `Documents/FLint/`. B's project folder has a new `.flint/backups/<number>.flp` and `.json`.
-- [ ] A green banner says the project file was updated, with **Reload now** and **Dismiss**.
-- [ ] **Reload now** opens the project in the same FL Studio window. If FL Studio asks to save, choose **No**. A's change is there, samples load without a "missing samples" dialog, and FLint reconnects to the session by itself (no ticket, no path to pick).
-- [ ] After the reload the banner is gone, and the unpushed changes banner is empty.
+- [x] A pushes a change (for example a new pattern or a BPM change). On B's computer a **New version from A (#...)** banner appears with **Pull latest** and **Not now**. Nothing downloads before B clicks.
+- [x] B (no unpushed changes) clicks **Pull latest** (or Pull on the card). No dialog. The toast says the project now has that version.
+- [x] No new folder appears under `Documents/FLint/`. B's project folder has a new `.flint/backups/<number>.flp` and `.json`.
+- [x] A green banner says the project file was updated, with **Reload now** and **Dismiss**.
+- [x] **Reload now** opens the project in the same FL Studio window. If FL Studio asks to save, choose **No**. A's change is there, samples load without a "missing samples" dialog, and FLint reconnects to the session by itself (no ticket, no path to pick).
+- [x] After the reload the banner is gone, and the unpushed changes banner is empty.
 - [ ] macOS: note what **Reload now** does (same window or a new one).
 
 ### A3. Pull with unpushed changes
 
-- [ ] B makes a change and saves (the unpushed changes banner shows it). A pushes another version. B clicks Pull.
-- [ ] A dialog lists B's unpushed changes with **Push mine first**, **Pull anyway** and **Cancel**.
-- [ ] **Cancel** does nothing.
-- [ ] **Push mine first** pushes B's change (a branch appears in the timeline), then pulls A's version. B's change is still in the history.
-- [ ] Repeat, then **Pull anyway**: A's version replaces the file, and a backup of B's file is in `.flint/backups/`.
+- [!] B makes a change and saves (the unpushed changes banner shows it). A pushes another version. B clicks Pull. *(Logged as #2 and #4: first save after editing an automation clip on Windows did not trigger the banner until a second edit/save; macOS `Cmd+S` also failed to show the unpushed banner.)*
+- [!] A dialog lists B's unpushed changes with **Push mine first**, **Pull anyway** and **Cancel**. *(Functional, logged as #3: uses default JUCE AlertWindow with mismatched theme and spawns as a separate window outside FL Studio.)*
+- [x] **Cancel** does nothing.
+- [x] **Push mine first** pushes B's change (a branch appears in the timeline), then pulls A's version. B's change is still in the history.
+- [x] Repeat, then **Pull anyway**: A's version replaces the file, and a backup of B's file is in `.flint/backups/`.
 - [ ] With a read-only ticket, the dialog has no Push mine first.
 
 ### A4. Saving the old project after a pull
 
-- [ ] B pulls, but instead of reloading, saves in FL Studio (Ctrl+S / Cmd+S) with the old project still open.
-- [ ] A red banner says FL Studio saved the old project over the pulled version, with **Restore #...** and **Keep mine**.
+- [!] B pulls, but instead of reloading, saves in FL Studio (Ctrl+S / Cmd+S) with the old project still open. *(Logged as #8: no red banner appears; the green reload banner stays up and the orange unpushed changes banner appears instead.)*
+- [!] A red banner says FL Studio saved the old project over the pulled version, with **Restore #...** and **Keep mine**. *(Failed: see #8.)*
 - [ ] **Restore** puts the pulled version back (then reload as in A2).
 - [ ] Repeat, then **Keep mine**: the banner goes away and the unpushed changes banner shows B's changes compared with the version before the pull.
 - [ ] Close and reopen the FLint window while the red banner is up: it is still there.
 
 ### A5. Backups
 
-- [ ] **Backups...** (next to Browse in the project row) lists one entry per pull or restore, newest first, with the date and "before pulling #...".
-- [ ] Choosing one asks for confirmation, then restores it and shows the reload banner. After the reload the project is the older file.
-- [ ] The restore itself made a backup, so restoring the newest entry undoes it.
+- [x] **Backups...** (next to Browse in the project row) lists one entry per pull or restore, newest first, with the date and "before pulling #...".
+- [x] Choosing one asks for confirmation, then restores it and shows the reload banner. After the reload the project is the older file.
+- [x] The restore itself made a backup, so restoring the newest entry undoes it.
 - [ ] After more than 20 pulls, only the newest 20 backups are kept for that project.
 
 ### A6. Join without automatic download
 
-- [ ] B, on a new empty project, adds FLint and joins with A's ticket (optionally picking a folder). Nothing is downloaded into a project by itself.
-- [ ] A banner says how many versions the session has and offers **Pull latest** into the folder (or `Documents/FLint/<session name>`).
-- [ ] **Pull latest** downloads the project there. The banner says to open it, with **Open in FL Studio**.
-- [ ] Opening it (choose whether to save the empty project) loads A's project, and FLint in it is already linked to the session.
+- [x] B, on a new empty project, adds FLint and joins with A's ticket (optionally picking a folder). Nothing is downloaded into a project by itself.
+- [x] A banner says how many versions the session has and offers **Pull latest** into the folder (or `Documents/FLint/<session name>`).
+- [x] **Pull latest** downloads the project there. The banner says to open it, with **Open in FL Studio**.
+- [x] Opening it (choose whether to save the empty project) loads A's project, and FLint in it is already linked to the session.
 - [ ] **Not now** hides the banner until a newer version arrives.
 
 ### A7. Versions saved without FLint
@@ -88,12 +88,12 @@ Names used below: **A** is the person who pushes, **B** is the person who pulls.
 
 ### B3. Collaborator names
 
-- [ ] Both display names show correctly on the presence pills and on cards after the upgrade.
+- [x] Both display names show correctly on the presence pills and on cards after the upgrade.
 - [ ] A collaborator still on beta.2 shows with a short id after the name (for example `Sam (1a2b3c4d)`) until they upgrade.
 
 ### B4. Responsiveness
 
-- [ ] While a preview is downloading from a collaborator (Play on a card that has never been played), Push, Pull and the unpushed changes banner still respond.
+- [x] While a preview is downloading from a collaborator (Play on a card that has never been played), Push, Pull and the unpushed changes banner still respond.
 
 ---
 
@@ -101,4 +101,16 @@ Names used below: **A** is the person who pushes, **B** is the person who pulls.
 
 | ID | Found in | Type | Summary | Planned Fix / Action |
 |---|---|---|---|---|
-| | | | | |
+| **#1** | A1 (Windows) | Bug (UI) | Hovering **Pull** and **Open a copy** on version cards shows no tooltip. | Verify `juce::TooltipWindow` is instantiated in `PluginEditor` and tooltips are wired on card buttons. |
+| **#2** | A3 (Windows) | Bug (Watcher / Diff) | Editing an automation clip graph and pressing `Ctrl+S` did not show the unpushed changes banner; editing a piano roll note and saving afterwards then showed *both* the arrangement/automation clip change and the note change. | Investigate why the first save was missed or suppressed by the save watcher or diff check. |
+| **#3** | A3 (Windows) | UX / UI | Confirmation dialog ("You have changes that are not pushed") uses default JUCE AlertWindow styling (inconsistent with FLint theme) and spawns as a separate window outside FL Studio. | Replace `AlertWindow` popups with an in-plugin themed modal overlay inside `PluginEditor`. |
+| **#4** | A3 (macOS) | Bug (Blocker / Watcher) | **Crucial:** On macOS (joined peer), saving with `Cmd+S` never shows the unpushed changes orange banner on its own. The unpushed changes only surface when the user triggers a Pull (e.g. pulling latest or pushing a blank commit and pulling it), which then shows the exact unpushed edits. Unclear yet whether this is macOS-specific (FSEvents / watcher) or specific to a joined/auto-bound session after Join + Pull. | Check whether the save watcher is registered/restarted for auto-bound pulled paths after Join/Pull and check macOS `notify` / FSEvents watcher behavior in daemon logs. |
+| **#5** | A3 / B4 (Windows + macOS) | Bug (Sync / Timeline) | Timeline state diverged between peers while both showed Connected: macOS shows commit `#01M9192Z` (18m ago) which is missing on Windows; `#01M919YP` also renders without a `BRANCH` badge and with a disconnected graph node on Windows vs connected with `BRANCH` on macOS. | Investigate iroh-docs entry sync reconciliation and `TimelineView` graph/branch-head calculation when a parent or sibling snapshot is missing. |
+| **#6** | A3 / B3 (macOS) | Bug (Presence) | On macOS (`abee`), `kshri` does not appear in the presence pills at all (only `abee (You)` is shown), even though Windows shows `abee · Online` and commits are syncing between them. | Check why `peers/<kshri>/env` or presence state is missing on macOS after reload/rebind. |
+| **#7** | A3 (Windows + macOS) | UX / Diff noise | `Mixer Master: FLint settings changed` appears repeatedly in commit diffs across pushes. | Ignore FLint's own plugin chunk changes in `flint-flp` diffing so FLint state updates do not pollute musical diffs or trigger false unpushed changes. |
+| **#8** | A4 (Windows) | Bug (Pull overwrite guard) | After pulling `#01M91A7S`, pressing `Ctrl+S` in FL Studio without reloading did NOT show the red "saved over pulled version" banner (`Restore` / `Keep mine`). Instead, the green reload banner stayed up and the normal orange unpushed-changes banner appeared (`BPM: 128 -> 124`, etc.), and stayed green + orange even after closing and reopening the FLint window. | Check daemon overwrite detection (`pending_reload` / file hash check in save watcher) and persistence/UI state for the red banner. |
+| **#9** | A2 (Windows) | UX / Reload | After clicking **Reload now**, FLint opens as a minimized application. | Check window focus/state behavior during Reload now on Windows. |
+| **#10** | beta.2 B2 (Windows + macOS) | Bug (Compatibility) | `abee` added third-party plugin ShaperBox (which `kshri` does not have; FL Studio popped up a missing-plugin dialog on reload). On `kshri`'s Compatibility tab (both before and after pull/reload), only `abee: Compatible` is shown, with no entry/warning for `kshri` (You) missing ShaperBox. | Show local user's own compatibility against the latest version on the Compatibility tab, and verify `flint-flp` extracts macOS AU/VST3 plugin names (e.g. ShaperBox) plus fix #6 so remote peers see `kshri`'s plugin env too. |
+| **#11** | beta.2 B3 (Windows) | Enhancement (FLP Diff) | Changing the Master mixer fader or main volume and pressing `Ctrl+S` does not show up as an unpushed change in the `.flp` diff. | Check whether mixer track volume/fader params are parsed/diffed in `flint-flp`. |
+| **#12** | beta.2 B3 (Windows) | Bug (UI / Layout) | The bottom audition transport bar (`Match -14 dB`, `Play`, `Stop`) did not appear / was clipped off-screen until unchecking **Detached** in FL Studio's plugin wrapper menu. | Review default plugin editor height, minimum size, and resize/layout behavior when FL Studio opens the plugin in Detached mode. |
+| **#13** | beta.2 B3 (Windows) | Bug / Design (Audio Preview) | Preview audition playback routes through FL Studio's Master channel (`processBlock` output), so Master fader / post-FLint processing affects playback, and user reported not hearing loudness differences between `#01M91BMP` (quiet waveform) and `#01M91BHY` (loud waveform). | Verify `AuditionPlayer` gain/LUFS matching (`Match -14 dB`) vs raw preview playback and document/check Master chain placement (post-fader effects / Master fader). |
