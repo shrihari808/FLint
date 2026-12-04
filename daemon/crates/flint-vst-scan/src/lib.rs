@@ -561,6 +561,8 @@ mod tests {
         };
 
         let peer = PeerEnvironment {
+            author_id: None,
+            node_sig: None,
             display_name: "Alex".into(),
             fl_version: Some("24.1.0".into()),
             installed_plugins: vec!["Serum2".into()], // Matches "Serum 2"!

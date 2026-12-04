@@ -954,6 +954,8 @@ fn cmd_check(
     };
 
     let peer = PeerEnvironment {
+        author_id: None,
+        node_sig: None,
         node_id: "local".into(),
         display_name: peer_name,
         fl_version: peer_fl_version,

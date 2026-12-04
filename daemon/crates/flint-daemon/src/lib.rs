@@ -34,6 +34,8 @@ pub fn local_peer_env(
     installed_plugins: Vec<String>,
 ) -> PeerEnvironment {
     PeerEnvironment {
+        author_id: None,
+        node_sig: None,
         node_id,
         display_name: display_name.to_string(),
         fl_version: None,

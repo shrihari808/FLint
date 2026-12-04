@@ -310,7 +310,15 @@ impl SyncNode {
         let doc = self.open_session_doc(session_id).await?;
         let author = self.docs.author_default().await?;
         let key = format!("peers/{}/env", self.node_id());
-        let bytes = serde_json::to_vec(env)?;
+        let author_hex = to_hex(author.as_bytes());
+        let signature = self
+            .endpoint
+            .secret_key()
+            .sign(&env_signing_message(&author_hex));
+        let mut env = env.clone();
+        env.author_id = Some(author_hex);
+        env.node_sig = Some(to_hex(&signature.to_bytes()));
+        let bytes = serde_json::to_vec(&env)?;
         doc.set_bytes(author, key.into_bytes(), bytes)
             .await
             .context("failed to publish peer environment")?;
@@ -318,6 +326,11 @@ impl SyncNode {
     }
 
     /// List advertised environments of all collaborators in a session.
+    ///
+    /// A record counts only if it is under its own node's key and, when signed, was written
+    /// by the author the node signed. Unsigned records (from daemons before 0.3.0-beta.3) are
+    /// still listed, with the node's short id after the name, but a signed record for the
+    /// same node always wins.
     pub async fn list_peer_envs(
         &self,
         session_id: &str,
@@ -325,15 +338,35 @@ impl SyncNode {
         let doc = self.open_session_doc(session_id).await?;
         let entries = doc.get_many(Query::key_prefix(PREFIX_PEERS)).await?;
         tokio::pin!(entries);
-        let mut by_key: BTreeMap<Vec<u8>, PeerEnvironment> = BTreeMap::new();
+        let mut by_key: BTreeMap<Vec<u8>, (EnvTrust, PeerEnvironment)> = BTreeMap::new();
         while let Some(Ok(entry)) = entries.next().await {
-            if let Ok(bytes) = self.blobs.blobs().get_bytes(entry.content_hash()).await {
-                if let Ok(env) = serde_json::from_slice::<PeerEnvironment>(&bytes) {
-                    by_key.insert(entry.key().to_vec(), env);
-                }
+            let Ok(bytes) = self.blobs.blobs().get_bytes(entry.content_hash()).await else {
+                continue;
+            };
+            let Ok(env) = serde_json::from_slice::<PeerEnvironment>(&bytes) else {
+                continue;
+            };
+            let trust = check_peer_env(entry.key(), &env, entry.author().as_bytes());
+            if trust == EnvTrust::Invalid {
+                continue;
+            }
+            let better = match by_key.get(entry.key()) {
+                None => true,
+                Some((t, old)) => (trust, env.updated_at) > (*t, old.updated_at),
+            };
+            if better {
+                by_key.insert(entry.key().to_vec(), (trust, env));
             }
         }
-        Ok(by_key.into_values().collect())
+        Ok(by_key
+            .into_values()
+            .map(|(trust, mut env)| {
+                if trust == EnvTrust::Unsigned {
+                    env.display_name = format!("{} ({})", env.display_name, short(&env.node_id, 8));
+                }
+                env
+            })
+            .collect())
     }
 
     /// Push a new deduplicated project snapshot (`.flp` folder or `.zip` loop package).
@@ -1808,6 +1841,64 @@ fn write_workspace_record(
     Ok(())
 }
 
+/// How far a `peers/<node>/env` record can be trusted (ordered: higher is better).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum EnvTrust {
+    /// Under another node's key, a bad signature, or written by an author the node did not sign.
+    Invalid,
+    /// No signature (written by a daemon before 0.3.0-beta.3).
+    Unsigned,
+    /// Signed by the node, and written by the author it signed.
+    Verified,
+}
+
+fn env_signing_message(author_hex: &str) -> Vec<u8> {
+    format!("flint/peer-env/author/v1/{author_hex}").into_bytes()
+}
+
+fn check_peer_env(key: &[u8], env: &PeerEnvironment, entry_author: &[u8; 32]) -> EnvTrust {
+    let key_node = std::str::from_utf8(key)
+        .ok()
+        .and_then(|k| k.strip_prefix("peers/"))
+        .and_then(|k| k.strip_suffix("/env"));
+    if key_node != Some(env.node_id.as_str()) {
+        return EnvTrust::Invalid;
+    }
+    let (author, sig) = match (&env.author_id, &env.node_sig) {
+        (None, None) => return EnvTrust::Unsigned,
+        (Some(author), Some(sig)) => (author, sig),
+        _ => return EnvTrust::Invalid,
+    };
+    if *author != to_hex(entry_author) {
+        return EnvTrust::Invalid;
+    }
+    let (Ok(node), Some(sig)) = (
+        EndpointId::from_str(&env.node_id),
+        from_hex(sig).and_then(|b| <[u8; 64]>::try_from(b).ok()),
+    ) else {
+        return EnvTrust::Invalid;
+    };
+    let signature = iroh::Signature::from_bytes(&sig);
+    match node.verify(&env_signing_message(author), &signature) {
+        Ok(()) => EnvTrust::Verified,
+        Err(_) => EnvTrust::Invalid,
+    }
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn from_hex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) || !s.is_ascii() {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
+}
+
 /// Set or clear the pending reload of a working copy, keeping its base.
 pub fn set_pending_reload(
     project_dir: &Path,
@@ -2171,6 +2262,66 @@ fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_env_records_must_be_signed_by_their_own_node() {
+        let node_key = iroh::SecretKey::generate();
+        let node_id = node_key.public().to_string();
+        let author = [7u8; 32];
+        let author_hex = to_hex(&author);
+        let signed = PeerEnvironment {
+            node_id: node_id.clone(),
+            display_name: "Bob".into(),
+            author_id: Some(author_hex.clone()),
+            node_sig: Some(to_hex(
+                &node_key.sign(&env_signing_message(&author_hex)).to_bytes(),
+            )),
+            ..Default::default()
+        };
+        let key = format!("peers/{node_id}/env");
+        assert_eq!(
+            check_peer_env(key.as_bytes(), &signed, &author),
+            EnvTrust::Verified
+        );
+        // Copied into another author's entry (someone else re-publishing Bob's record).
+        assert_eq!(
+            check_peer_env(key.as_bytes(), &signed, &[8u8; 32]),
+            EnvTrust::Invalid
+        );
+        // Under another node's key, or claiming another node in the payload.
+        let other = iroh::SecretKey::generate().public().to_string();
+        assert_eq!(
+            check_peer_env(format!("peers/{other}/env").as_bytes(), &signed, &author),
+            EnvTrust::Invalid
+        );
+        // Signed by a different key.
+        let mut forged = signed.clone();
+        forged.node_sig = Some(to_hex(
+            &iroh::SecretKey::generate()
+                .sign(&env_signing_message(&author_hex))
+                .to_bytes(),
+        ));
+        assert_eq!(
+            check_peer_env(key.as_bytes(), &forged, &author),
+            EnvTrust::Invalid
+        );
+        forged.node_sig = Some("zz".into());
+        assert_eq!(
+            check_peer_env(key.as_bytes(), &forged, &author),
+            EnvTrust::Invalid
+        );
+        // Old daemons: no signature at all.
+        let old = PeerEnvironment {
+            node_id: node_id.clone(),
+            display_name: "Old".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            check_peer_env(key.as_bytes(), &old, &author),
+            EnvTrust::Unsigned
+        );
+        assert!(EnvTrust::Verified > EnvTrust::Unsigned && EnvTrust::Unsigned > EnvTrust::Invalid);
+    }
 
     #[test]
     fn sanitizes_zip_paths() {

@@ -187,6 +187,14 @@ pub struct PeerEnvironment {
     pub fl_version: Option<String>,
     pub installed_plugins: Vec<String>,
     pub updated_at: u64,
+    /// The shared-document author that writes this record (hex), and `node_sig`: that author
+    /// id signed with the node's key. Together they prove the record under `peers/<node_id>`
+    /// was written by that node, so nobody can take another collaborator's name. Missing in
+    /// records written before 0.3.0-beta.3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_sig: Option<String>,
 }
 
 /// Result of checking a project's plugins against a collaborator's environment.

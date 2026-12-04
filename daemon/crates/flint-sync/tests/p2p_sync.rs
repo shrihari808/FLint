@@ -149,6 +149,8 @@ async fn two_peer_scenario(network: NetworkMode) {
         .publish_peer_env(
             &sid,
             &PeerEnvironment {
+                author_id: None,
+                node_sig: None,
                 node_id: node_a.node_id(),
                 display_name: "Shri".into(),
                 ..Default::default()
