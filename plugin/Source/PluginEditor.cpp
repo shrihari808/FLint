@@ -277,6 +277,92 @@ void FLintAudioProcessorEditor::UnpushedBanner::paint (juce::Graphics& g)
         g.drawText (text::bullet + " " + lines[i], area.removeFromTop (16), juce::Justification::centredLeft, true);
 }
 
+namespace
+{
+/** A dialog with two or three buttons. The callback gets 1 for the first button, 2 for the
+    second, and 0 for the last one (Cancel) or Escape. */
+void askChoice (juce::Component* parent, const juce::String& title, const juce::String& message,
+                juce::MessageBoxIconType icon, const juce::StringArray& buttons,
+                std::function<void (int)> onResult)
+{
+    auto* window = new juce::AlertWindow (title, message, icon, parent);
+    for (int i = 0; i < buttons.size(); ++i)
+    {
+        const bool last = (i == buttons.size() - 1);
+        window->addButton (buttons[i], last ? 0 : i + 1,
+                           last ? juce::KeyPress (juce::KeyPress::escapeKey) : juce::KeyPress());
+    }
+    window->enterModalState (true, juce::ModalCallbackFunction::create (std::move (onResult)), true);
+}
+} // namespace
+
+FLintAudioProcessorEditor::ActionBanner::ActionBanner()
+{
+    stylePrimaryButton (primary);
+    styleSecondaryButton (secondary);
+    // Copy the action before running it: it may call show() again, which replaces it.
+    primary.onClick   = [this] { auto action = onPrimary;   if (action) action(); };
+    secondary.onClick = [this] { auto action = onSecondary; if (action) action(); };
+    addAndMakeVisible (primary);
+    addChildComponent (secondary);
+}
+
+void FLintAudioProcessorEditor::ActionBanner::show (const juce::String& text, juce::Colour c,
+                                                    const juce::String& primaryText, std::function<void()> primaryAction,
+                                                    const juce::String& secondaryText, std::function<void()> secondaryAction)
+{
+    message = text;
+    colour  = c;
+    primary.setButtonText (primaryText);
+    onPrimary = std::move (primaryAction);
+    secondary.setButtonText (secondaryText);
+    onSecondary = std::move (secondaryAction);
+    secondary.setVisible (secondaryText.isNotEmpty());
+    setVisible (true);
+    resized();
+    repaint();
+}
+
+juce::TextLayout FLintAudioProcessorEditor::ActionBanner::layoutFor (int width) const
+{
+    juce::AttributedString s;
+    s.setText (message);
+    s.setFont (juce::Font (juce::FontOptions (12.0f)));
+    s.setColour (palette::textPrimary);
+    s.setWordWrap (juce::AttributedString::byWord);
+    juce::TextLayout layout;
+    layout.createLayout (s, (float) juce::jmax (40, width - 20));
+    return layout;
+}
+
+int FLintAudioProcessorEditor::ActionBanner::heightForWidth (int width) const
+{
+    const int textH = (int) std::ceil (layoutFor (width).getHeight());
+    return 8 + juce::jmax (16, textH) + 6 + 24 + 8;
+}
+
+void FLintAudioProcessorEditor::ActionBanner::paint (juce::Graphics& g)
+{
+    auto bounds = getLocalBounds().toFloat();
+    g.setColour (colour.withAlpha (0.14f));
+    g.fillRoundedRectangle (bounds, 6.0f);
+    g.setColour (colour.withAlpha (0.65f));
+    g.drawRoundedRectangle (bounds.reduced (0.5f), 6.0f, 1.0f);
+
+    auto layout = layoutFor (getWidth());
+    layout.draw (g, juce::Rectangle<float> (10.0f, 8.0f, (float) getWidth() - 20.0f, layout.getHeight()));
+}
+
+void FLintAudioProcessorEditor::ActionBanner::resized()
+{
+    auto row = getLocalBounds().reduced (10, 8).removeFromBottom (24);
+    auto widthOf = [] (juce::TextButton& b) { return juce::jmax (80, b.getBestWidthForHeight (24) + 8); };
+    primary.setBounds (row.removeFromLeft (juce::jmin (row.getWidth(), widthOf (primary))));
+    row.removeFromLeft (6);
+    if (secondary.isVisible())
+        secondary.setBounds (row.removeFromLeft (juce::jmin (row.getWidth(), widthOf (secondary))));
+}
+
 // =============================================================================
 // FLintAudioProcessorEditor
 // =============================================================================
@@ -285,8 +371,8 @@ FLintAudioProcessorEditor::FLintAudioProcessorEditor (FLintAudioProcessor& p)
     : AudioProcessorEditor (&p),
       audioProcessor (p),
       timelineList ({
-          [this] (const SnapshotInfo& snap) { handlePull (snap, false); },
-          [this] (const SnapshotInfo& snap) { handlePull (snap, true); },
+          [this] (const SnapshotInfo& snap) { handlePull (snap.id); },
+          [this] (const SnapshotInfo& snap) { handleOpenCopy (snap.id); },
           [this] (const SnapshotInfo& snap)
           {
               explicitParentId = (explicitParentId == snap.id) ? juce::String() : snap.id;
@@ -341,9 +427,12 @@ FLintAudioProcessorEditor::FLintAudioProcessorEditor (FLintAudioProcessor& p)
         downloadStatus.clear();
         explicitParentId.clear();
         unpushedDiffLines.clear();
+        projectStatus.reset();
+        hiddenNewVersionId.clear();
         foreignBannerDismissed = false;
         updateHeaderAndVisibility();
         refreshSessionsList();
+        refreshLinkableBindings();
     };
     addAndMakeVisible (unlinkBtn);
 
@@ -384,8 +473,15 @@ FLintAudioProcessorEditor::FLintAudioProcessorEditor (FLintAudioProcessor& p)
     stylePrimaryButton (foreignJoinBtn);
     foreignJoinBtn.onClick = [this]()
     {
+        // A project FLint already knows on this computer (e.g. pulled as a copy): link to it.
+        if (! linkableBindings.empty())
+        {
+            handleLinkMenu();
+            return;
+        }
         foreignBannerDismissed = true;
         joinTicketEditor.grabKeyboardFocus();
+        updateBanners();
         resized();
         repaint();
     };
@@ -507,6 +603,10 @@ FLintAudioProcessorEditor::FLintAudioProcessorEditor (FLintAudioProcessor& p)
                                   });
     };
 
+    styleSecondaryButton (backupsBtn);
+    backupsBtn.setTooltip ("Restore one of the last 20 versions of this project file that Pull or Restore replaced");
+    backupsBtn.onClick = [this]() { handleBackupsMenu(); };
+
     pushNoteEditor.setTextToShowWhenEmpty ("What changed? (optional push note)", palette::textMuted);
     pushNoteEditor.onReturnKey = [this]() { handlePush(); };
 
@@ -575,6 +675,7 @@ FLintAudioProcessorEditor::FLintAudioProcessorEditor (FLintAudioProcessor& p)
 
     timelineTab.addAndMakeVisible (flpPathEditor);
     timelineTab.addAndMakeVisible (flpBrowseBtn);
+    timelineTab.addChildComponent (backupsBtn);
     timelineTab.addChildComponent (unpushedBanner);
     timelineTab.addAndMakeVisible (pushNoteEditor);
     timelineTab.addChildComponent (clearBaseBtn);
@@ -712,6 +813,9 @@ FLintAudioProcessorEditor::FLintAudioProcessorEditor (FLintAudioProcessor& p)
     tabs.addTab ("Compatibility", palette::bgDark, &compatTab, false);
     tabs.addTab ("Settings", palette::bgDark, &settingsTab, false);
     addChildComponent (tabs);
+
+    for (auto* b : { &undoneBanner, &reloadBanner, &copyBanner, &newVersionBanner, &linkBanner })
+        addChildComponent (b);
 
     // Wire listeners
     audioProcessor.addChangeListener (this);
@@ -903,12 +1007,24 @@ void FLintAudioProcessorEditor::daemonEventReceived (const DaemonEvent& event)
                                 ? event.bindingId == audioProcessor.getBindingId()
                                 : (mySessionId.isNotEmpty() && event.sessionId == mySessionId);
             if (mine)
+            {
                 showUnpushedChanges (event.diffSummary);
+                if (projectStatus.has_value() && projectStatus->reloadRequired.active)
+                    refreshProjectStatus(); // the save may have been the reload
+            }
             break;
         }
 
+        case DaemonEvent::Type::PullOverwritten:
+        case DaemonEvent::Type::ProjectCopyDetected:
+            // The processor keeps these (they must outlive this window) and tells us through
+            // its change message. The project status changed too.
+            refreshProjectStatus();
+            break;
+
         case DaemonEvent::Type::SessionsChanged:
             refreshSessionsList();
+            refreshLinkableBindings();
             if (mySessionId.isNotEmpty())
                 refreshSessionState();
             break;
@@ -947,7 +1063,8 @@ void FLintAudioProcessorEditor::beginJobRequest()
 void FLintAudioProcessorEditor::jobRequestFailed()
 {
     jobRequestPending = false;
-    pendingContinueOnPull = false;
+    pendingWorkingCopyPull = false;
+    pullAfterPushSnapshotId.clear();
     updateJobUiState();
 }
 
@@ -988,7 +1105,8 @@ void FLintAudioProcessorEditor::clearActiveJob()
 {
     activeJobId.clear();
     jobRequestPending = false;
-    pendingContinueOnPull = false;
+    pendingWorkingCopyPull = false;
+    pullAfterPushSnapshotId.clear();
     updateJobUiState();
 }
 
@@ -1009,12 +1127,16 @@ void FLintAudioProcessorEditor::handleJobFinished (const JobInfo& job)
     if (job.jobId.isEmpty() || job.jobId != activeJobId || job.status == "running")
         return;
 
-    const bool continueOnPull = pendingContinueOnPull;
+    const bool workingCopy   = pendingWorkingCopyPull;
+    const auto pullAfterPush = pullAfterPushSnapshotId;
     clearActiveJob();
 
     if (job.status == "failed")
     {
-        setToast (job.kind.toUpperCase() + " failed: " + job.error.message, palette::danger);
+        juce::String msg = job.kind.toUpperCase() + " failed: " + job.error.message;
+        if (job.kind == "push" && pullAfterPush.isNotEmpty())
+            msg << ". Nothing was pulled.";
+        setToast (msg, palette::danger);
         return;
     }
     if (job.status != "succeeded")
@@ -1036,7 +1158,7 @@ void FLintAudioProcessorEditor::handleJobFinished (const JobInfo& job)
         }
         if (pr.divergedFromLatest)
         {
-            setToast ("Parallel branch created: someone pushed while you worked on an older base. Use 'Continue from here' on any version to choose which branch continues.",
+            setToast ("Parallel branch created: someone pushed while you worked on an older base. Both versions are kept; Pull the one you want to continue from.",
                       palette::branchCyan);
         }
         else
@@ -1049,24 +1171,44 @@ void FLintAudioProcessorEditor::handleJobFinished (const JobInfo& job)
             setToast (msg, pr.missingSamples.isEmpty() ? palette::online : palette::warning);
         }
         refreshSessionState();
+        if (pullAfterPush.isNotEmpty())
+            startWorkingCopyPull (pullAfterPush); // "Push mine first": now pull what was asked for
     }
     else if (job.kind == "pull" && job.pullResult.has_value())
     {
-        const auto& pull = *job.pullResult;
-        lastPulledFlpPath = pull.flpPath;
-        lastPulledDir     = pull.outputDir;
+        const auto& pull   = *job.pullResult;
+        const auto shortId = "#" + pull.snapshot.id.substring (0, 8);
 
-        if (continueOnPull && pull.flpPath.isNotEmpty())
+        if (workingCopy)
         {
-            audioProcessor.updateBoundFlpPath (pull.flpPath);
-            flpPathEditor.setText (pull.flpPath, false);
+            auto binding = audioProcessor.getLocalBinding();
+            if (binding.has_value() && pull.flpPath.isNotEmpty()
+                && (binding->flpPath.isEmpty() || juce::File (binding->flpPath) != juce::File (pull.flpPath)))
+            {
+                audioProcessor.updateBoundFlpPath (pull.flpPath);
+                flpPathEditor.setText (pull.flpPath, false);
+            }
             explicitParentId.clear();
-        }
+            audioProcessor.clearUndonePull();
+            showUnpushedChanges ({});
 
-        juce::String msg = "Pulled #" + pull.snapshot.id.substring (0, 8)
-                           + " (" + juce::String (pull.filesWritten) + " files, "
-                           + juce::String (pull.rewrittenSamplePaths) + " sample paths rewritten)";
-        setToast (msg, palette::online, true);
+            juce::String msg = pull.inPlace ? "Your project now has " + shortId + "."
+                                            : "Downloaded " + shortId + " as " + juce::File (pull.flpPath).getFileName() + ".";
+            msg << " " << pull.filesWritten << " file(s) written";
+            if (pull.reusedLocalSamples > 0)
+                msg << ", " << pull.reusedLocalSamples << " sample(s) already on this computer";
+            msg << ".";
+            setToast (msg, palette::online);
+            refreshSessionState();
+        }
+        else
+        {
+            lastPulledFlpPath = pull.flpPath;
+            lastPulledDir     = pull.outputDir;
+            setToast ("Opened a copy of " + shortId + " in a new folder (" + juce::String (pull.filesWritten)
+                          + " files). Your project was not changed.",
+                      palette::online, true);
+        }
         updateTimelineView();
     }
     else if (job.kind == "sync" && job.syncResult.has_value())
@@ -1095,6 +1237,7 @@ void FLintAudioProcessorEditor::refreshAllFromDaemon()
     refreshProfile();
     refreshDaemonSettings();
     refreshSessionsList();
+    refreshLinkableBindings();
     refreshSessionState();
 }
 
@@ -1157,16 +1300,31 @@ void FLintAudioProcessorEditor::refreshProjectStatus()
 {
     auto binding = audioProcessor.getLocalBinding();
     if (! binding.has_value() || binding->flpPath.isEmpty())
+    {
+        if (projectStatus.has_value())
+        {
+            projectStatus.reset();
+            updateBanners();
+            resized();
+        }
         return;
+    }
 
     audioProcessor.getDaemonClient().getBinding (binding->bindingId,
                                                  [sp = safeThis, id = binding->bindingId] (DaemonClient::Result<ProjectStatus> res)
     {
-        if (sp == nullptr || ! res.ok || ! res.value.unpushedKnown)
+        if (sp == nullptr || sp->audioProcessor.getBindingId() != id)
             return;
-        if (sp->audioProcessor.getBindingId() != id)
-            return;
-        sp->showUnpushedChanges (res.value.unpushedChanges);
+        if (res.ok)
+        {
+            sp->applyProjectStatus (res.value);
+        }
+        else if (res.statusCode == 404)
+        {
+            sp->projectStatus.reset();
+            sp->updateBanners();
+            sp->resized();
+        }
     });
 }
 
@@ -1284,17 +1442,71 @@ void FLintAudioProcessorEditor::handleBindExistingSession()
 void FLintAudioProcessorEditor::handlePush()
 {
     auto binding = audioProcessor.getLocalBinding();
-    if (! binding.has_value() || isJobBusy())
+    if (! binding.has_value() || isJobBusy() || pushCheckPending)
         return;
 
     auto flpPath = flpPathEditor.getText().trim();
     if (flpPath.isEmpty() || ! juce::File (flpPath).existsAsFile())
     {
+        pullAfterPushSnapshotId.clear();
         setToast ("Select an existing .flp or .zip project file before pushing.", palette::warning);
         return;
     }
 
     audioProcessor.updateBoundFlpPath (flpPath);
+    if (! daemonSupportsWorkingCopy())
+    {
+        startPush();
+        return;
+    }
+
+    // Warn when the file on disk has no FLint in it: whoever opens this version would have to
+    // add FLint and link it by hand.
+    pushCheckPending = true;
+    audioProcessor.getDaemonClient().getBinding (binding->bindingId,
+                                                 [sp = safeThis, id = binding->bindingId] (DaemonClient::Result<ProjectStatus> res)
+    {
+        if (sp == nullptr)
+            return;
+        sp->pushCheckPending = false;
+        if (sp->audioProcessor.getBindingId() != id || sp->isJobBusy())
+        {
+            sp->pullAfterPushSnapshotId.clear();
+            return;
+        }
+        if (res.ok)
+            sp->applyProjectStatus (res.value);
+        if (! res.ok || ! res.value.flintSaved.has_value() || *res.value.flintSaved)
+        {
+            sp->startPush();
+            return;
+        }
+        askChoice (sp.getComponent(), "FLint is not saved in this project",
+                   "The project file on disk has no FLint in it yet. Save the project in FL Studio first "
+                   "(Ctrl+S, or Cmd+S on a Mac) so collaborators get FLint when they open this version.",
+                   juce::MessageBoxIconType::WarningIcon, { "Push anyway", "Cancel" },
+                   [sp] (int result)
+                   {
+                       if (sp == nullptr)
+                           return;
+                       if (result == 1)
+                           sp->startPush();
+                       else
+                           sp->pullAfterPushSnapshotId.clear();
+                   });
+    });
+}
+
+void FLintAudioProcessorEditor::startPush()
+{
+    auto binding = audioProcessor.getLocalBinding();
+    auto flpPath = flpPathEditor.getText().trim();
+    if (! binding.has_value() || isJobBusy() || flpPath.isEmpty())
+    {
+        pullAfterPushSnapshotId.clear();
+        return;
+    }
+
     auto note = pushNoteEditor.getText().trim();
 
     juce::String previewPath;
@@ -1323,16 +1535,105 @@ void FLintAudioProcessorEditor::handlePush()
     });
 }
 
-void FLintAudioProcessorEditor::handlePull (const SnapshotInfo& snap, bool continueFromHere)
+void FLintAudioProcessorEditor::handlePull (const juce::String& snapshotId)
+{
+    auto binding = audioProcessor.getLocalBinding();
+    if (! binding.has_value() || isJobBusy() || snapshotId.isEmpty())
+        return; // one job at a time: a double click must not start a second pull
+
+    if (! daemonSupportsWorkingCopy())
+    {
+        // An older background service can only download into a new folder.
+        setToast ("Update FLint to pull into your project. Opening a copy instead.", palette::warning);
+        startCopyPull (snapshotId);
+        return;
+    }
+
+    if (binding->flpPath.isEmpty())
+    {
+        startWorkingCopyPull (snapshotId); // first checkout: nothing on disk to lose
+        return;
+    }
+
+    // Ask for fresh unpushed changes: the banner can be a few seconds old.
+    audioProcessor.getDaemonClient().getBinding (binding->bindingId,
+                                                 [sp = safeThis, snapshotId, id = binding->bindingId] (DaemonClient::Result<ProjectStatus> res)
+    {
+        if (sp == nullptr || sp->audioProcessor.getBindingId() != id || sp->isJobBusy())
+            return;
+        if (res.ok)
+            sp->applyProjectStatus (res.value);
+        const bool unpushed = res.ok && res.value.unpushedKnown && ! res.value.unpushedChanges.isEmpty();
+        if (! unpushed)
+        {
+            sp->startWorkingCopyPull (snapshotId);
+            return;
+        }
+
+        const auto& changes = res.value.unpushedChanges;
+        const auto shortId  = "#" + snapshotId.substring (0, 8);
+        const bool writable = ! sp->sessionState.has_value() || sp->sessionState->session.writable;
+
+        juce::String msg = "Your project has changes that are not in any version yet:\n";
+        for (int i = 0; i < juce::jmin (4, changes.size()); ++i)
+            msg << "  - " << changes[i] << "\n";
+        if (changes.size() > 4)
+            msg << "  (+" << (changes.size() - 4) << " more)\n";
+        msg << "\n";
+        if (writable)
+            msg << "Push mine first: push your changes as a new version, then pull " << shortId << ".\n";
+        msg << "Pull anyway: replace your project with " << shortId
+            << ". Your current file is backed up and can be restored from Backups...";
+
+        juce::StringArray buttons;
+        if (writable)
+            buttons.add ("Push mine first");
+        buttons.add ("Pull anyway");
+        buttons.add ("Cancel");
+
+        askChoice (sp.getComponent(), "You have changes that are not pushed", msg,
+                   juce::MessageBoxIconType::QuestionIcon, buttons,
+                   [sp, snapshotId, writable] (int result)
+                   {
+                       if (sp == nullptr || result == 0 || sp->isJobBusy())
+                           return;
+                       if (writable && result == 1)
+                       {
+                           sp->pullAfterPushSnapshotId = snapshotId;
+                           sp->handlePush();
+                           return;
+                       }
+                       sp->startWorkingCopyPull (snapshotId);
+                   });
+    });
+}
+
+void FLintAudioProcessorEditor::handleOpenCopy (const juce::String& snapshotId)
+{
+    if (! audioProcessor.getLocalBinding().has_value() || isJobBusy() || snapshotId.isEmpty())
+        return;
+    startCopyPull (snapshotId);
+}
+
+void FLintAudioProcessorEditor::startWorkingCopyPull (const juce::String& snapshotId)
 {
     auto binding = audioProcessor.getLocalBinding();
     if (! binding.has_value() || isJobBusy())
-        return; // one job at a time: a double click must not start a second pull
+        return;
 
-    pendingContinueOnPull = continueFromHere;
-    setToast ("Pulling #" + snap.id.substring (0, 8) + " (downloading any missing samples)...", palette::accent);
+    // The daemon replaces the bound file when it knows this binding. Otherwise (first
+    // checkout) it writes the project into this folder.
+    const auto outDir = binding->flpPath.isNotEmpty()
+                            ? juce::File (binding->flpPath).getParentDirectory().getFullPathName()
+                            : defaultCheckoutDir();
+    const auto shortId = "#" + snapshotId.substring (0, 8);
+    setToast (binding->flpPath.isNotEmpty()
+                  ? "Pulling " + shortId + " into your project (your current file is backed up first)..."
+                  : "Downloading " + shortId + " into " + outDir + "...",
+              palette::accent);
     beginJobRequest();
-    audioProcessor.getDaemonClient().pullSession (binding->sessionId, snap.id, binding->pullOutDir, {}, true,
+    pendingWorkingCopyPull = true;
+    audioProcessor.getDaemonClient().pullSession (binding->sessionId, snapshotId, outDir, binding->bindingId, true,
                                                   [sp = safeThis] (DaemonClient::Result<juce::String> res)
     {
         if (sp == nullptr) return;
@@ -1344,6 +1645,403 @@ void FLintAudioProcessorEditor::handlePull (const SnapshotInfo& snap, bool conti
         }
         sp->setActiveJob (res.value);
     });
+}
+
+void FLintAudioProcessorEditor::startCopyPull (const juce::String& snapshotId)
+{
+    auto binding = audioProcessor.getLocalBinding();
+    if (! binding.has_value() || isJobBusy())
+        return;
+
+    setToast ("Downloading a copy of #" + snapshotId.substring (0, 8) + " into a new folder...", palette::accent);
+    beginJobRequest();
+    pendingWorkingCopyPull = false;
+    audioProcessor.getDaemonClient().pullSession (binding->sessionId, snapshotId, binding->pullOutDir, {}, true,
+                                                  [sp = safeThis] (DaemonClient::Result<juce::String> res)
+    {
+        if (sp == nullptr) return;
+        if (! res.ok)
+        {
+            sp->jobRequestFailed();
+            sp->setToast ("Pull failed: " + res.error.message, palette::danger);
+            return;
+        }
+        sp->setActiveJob (res.value);
+    });
+}
+
+void FLintAudioProcessorEditor::handleReloadNow()
+{
+    auto binding = audioProcessor.getLocalBinding();
+    if (! binding.has_value() || binding->flpPath.isEmpty())
+        return;
+    juce::File flp (binding->flpPath);
+    if (! flp.existsAsFile())
+    {
+        setToast ("The project file is missing: " + flp.getFullPathName(), palette::danger);
+        return;
+    }
+    // FL Studio opens the file in its current window (asking first whether to save the open project).
+    if (! flp.startAsProcess())
+        setToast ("Could not open the project. Open it from FL Studio's File menu.", palette::warning);
+}
+
+void FLintAudioProcessorEditor::handleDismissReload()
+{
+    auto binding = audioProcessor.getLocalBinding();
+    if (! binding.has_value())
+        return;
+    audioProcessor.getDaemonClient().setReloadState (binding->bindingId, "dismiss",
+                                                     [sp = safeThis, id = binding->bindingId] (DaemonClient::Result<ProjectStatus> res)
+    {
+        if (sp == nullptr || sp->audioProcessor.getBindingId() != id)
+            return;
+        if (! res.ok)
+        {
+            sp->setToast ("Could not dismiss: " + res.error.message, palette::danger);
+            return;
+        }
+        sp->applyProjectStatus (res.value);
+    });
+}
+
+void FLintAudioProcessorEditor::handleRestoreUndone (const FLintAudioProcessor::UndonePull& undone)
+{
+    auto binding = audioProcessor.getLocalBinding();
+    if (! binding.has_value() || isJobBusy())
+        return;
+
+    if (undone.restoreBackupId.isNotEmpty())
+    {
+        audioProcessor.getDaemonClient().restoreBackup (binding->bindingId, undone.restoreBackupId,
+                                                        [sp = safeThis, id = binding->bindingId] (DaemonClient::Result<ProjectStatus> res)
+        {
+            if (sp == nullptr)
+                return;
+            if (! res.ok)
+            {
+                sp->setToast ("Restore failed: " + res.error.message, palette::danger);
+                return;
+            }
+            sp->audioProcessor.clearUndonePull();
+            if (sp->audioProcessor.getBindingId() == id)
+                sp->applyProjectStatus (res.value);
+            sp->setToast ("Backup restored. Reload the project to see it.", palette::online);
+        });
+        return;
+    }
+
+    if (undone.snapshotId.isEmpty())
+    {
+        audioProcessor.clearUndonePull();
+        return;
+    }
+    // Pull the same version again. What FL Studio saved is backed up first, as with any pull.
+    startWorkingCopyPull (undone.snapshotId);
+}
+
+void FLintAudioProcessorEditor::handleKeepMine()
+{
+    auto binding = audioProcessor.getLocalBinding();
+    if (! binding.has_value())
+        return;
+    audioProcessor.getDaemonClient().setReloadState (binding->bindingId, "keep_local",
+                                                     [sp = safeThis, id = binding->bindingId] (DaemonClient::Result<ProjectStatus> res)
+    {
+        if (sp == nullptr)
+            return;
+        if (! res.ok)
+        {
+            sp->setToast ("Could not keep your file: " + res.error.message, palette::danger);
+            if (res.statusCode >= 400 && res.statusCode < 500)
+                sp->audioProcessor.clearUndonePull(); // nothing left to decide on the daemon side
+            return;
+        }
+        sp->audioProcessor.clearUndonePull();
+        if (sp->audioProcessor.getBindingId() == id)
+            sp->applyProjectStatus (res.value);
+        sp->setToast ("Kept the project you saved. Push it when you are ready.", palette::online);
+    });
+}
+
+void FLintAudioProcessorEditor::handleBackupsMenu()
+{
+    auto binding = audioProcessor.getLocalBinding();
+    if (! binding.has_value())
+        return;
+
+    audioProcessor.getDaemonClient().listBackups (binding->bindingId,
+                                                  [sp = safeThis, id = binding->bindingId] (DaemonClient::Result<std::vector<BackupInfo>> res)
+    {
+        if (sp == nullptr || sp->audioProcessor.getBindingId() != id)
+            return;
+        if (! res.ok)
+        {
+            sp->setToast ("Could not list backups: " + res.error.message, palette::danger);
+            return;
+        }
+
+        auto backups = std::make_shared<std::vector<BackupInfo>> (std::move (res.value));
+        auto describe = [] (const BackupInfo& b)
+        {
+            const auto when = juce::Time (b.createdAtMs()).formatted ("%d %b %Y, %H:%M");
+            const juce::String why = b.reason == "restore"
+                                         ? juce::String ("before restoring a backup")
+                                         : (b.replacedBy.isNotEmpty() ? "before pulling #" + b.replacedBy.substring (0, 8)
+                                                                      : juce::String ("before a pull"));
+            return when + "  (" + why + ")";
+        };
+
+        juce::PopupMenu menu;
+        menu.addSectionHeader ("Restore an earlier project file");
+        if (backups->empty())
+            menu.addItem (1, "No backups yet. FLint makes one each time Pull or Restore replaces the file.", false, false);
+        int itemId = 2;
+        for (const auto& b : *backups)
+            menu.addItem (itemId++, describe (b));
+
+        menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&sp->backupsBtn),
+                            [sp, backups, id, describe] (int chosen)
+        {
+            if (sp == nullptr || chosen < 2 || (size_t) (chosen - 2) >= backups->size())
+                return;
+            const auto backup = (*backups)[(size_t) (chosen - 2)];
+            askChoice (sp.getComponent(), "Restore this backup?",
+                       "Replace your project file with the backup from " + describe (backup) + "?\n"
+                       "Your current file is backed up first, so you can undo this from Backups...",
+                       juce::MessageBoxIconType::QuestionIcon, { "Restore", "Cancel" },
+                       [sp, id, backupId = backup.backupId] (int result)
+                       {
+                           if (sp == nullptr || result != 1)
+                               return;
+                           sp->audioProcessor.getDaemonClient().restoreBackup (id, backupId,
+                                                                               [sp, id] (DaemonClient::Result<ProjectStatus> r)
+                           {
+                               if (sp == nullptr)
+                                   return;
+                               if (! r.ok)
+                               {
+                                   sp->setToast ("Restore failed: " + r.error.message, palette::danger);
+                                   return;
+                               }
+                               sp->audioProcessor.clearUndonePull();
+                               if (sp->audioProcessor.getBindingId() == id)
+                                   sp->applyProjectStatus (r.value);
+                               sp->setToast ("Backup restored. Reload the project to see it.", palette::online);
+                           });
+                       });
+        });
+    });
+}
+
+void FLintAudioProcessorEditor::refreshLinkableBindings()
+{
+    audioProcessor.getDaemonClient().listBindings ([sp = safeThis] (DaemonClient::Result<std::vector<BindingInfo>> res)
+    {
+        if (sp == nullptr || ! res.ok)
+            return;
+        auto all = std::move (res.value);
+        std::sort (all.begin(), all.end(), [] (const BindingInfo& a, const BindingInfo& b) { return a.updatedAt > b.updatedAt; });
+
+        std::vector<BindingInfo> list;
+        std::set<juce::String> seen;
+        for (const auto& b : all)
+        {
+            if (b.flpPath.isEmpty() || ! juce::File (b.flpPath).existsAsFile())
+                continue;
+            if (! seen.insert (juce::File (b.flpPath).getFullPathName().toLowerCase() + "|" + b.sessionId).second)
+                continue; // several FLint instances share this project
+            list.push_back (b);
+            if (list.size() >= 10)
+                break;
+        }
+        sp->linkableBindings = std::move (list);
+        sp->updateBanners();
+        sp->resized();
+        sp->repaint();
+    });
+}
+
+void FLintAudioProcessorEditor::handleLinkMenu()
+{
+    if (linkableBindings.empty())
+    {
+        refreshLinkableBindings();
+        return;
+    }
+
+    juce::PopupMenu menu;
+    menu.addSectionHeader ("Link this FLint to a project");
+    int itemId = 1;
+    for (const auto& b : linkableBindings)
+    {
+        juce::String sessionName = b.sessionId.substring (0, 8);
+        for (const auto& s : availableSessions)
+        {
+            if (s.sessionId == b.sessionId)
+            {
+                sessionName = s.displayTitle();
+                break;
+            }
+        }
+        menu.addItem (itemId++, juce::File (b.flpPath).getFileName() + "  (" + sessionName + ")");
+    }
+
+    auto choices = linkableBindings; // the list can change while the menu is open
+    menu.showMenuAsync (juce::PopupMenu::Options().withMousePosition(), [sp = safeThis, choices] (int chosen)
+    {
+        if (sp == nullptr || chosen < 1 || chosen > (int) choices.size())
+            return;
+        const auto& b = choices[(size_t) (chosen - 1)];
+        sp->audioProcessor.bindSession (b.sessionId, b.flpPath);
+        // The user is in this project now, so a reload FLint asked for is done.
+        sp->audioProcessor.getDaemonClient().setReloadState (sp->audioProcessor.getBindingId(), "dismiss",
+                                                             [] (DaemonClient::Result<ProjectStatus>) {});
+        sp->foreignBannerDismissed = false;
+        sp->setToast ("Linked to " + juce::File (b.flpPath).getFileName() + ".", palette::online);
+        sp->refreshAllFromDaemon();
+    });
+}
+
+void FLintAudioProcessorEditor::applyProjectStatus (const ProjectStatus& status)
+{
+    projectStatus = status;
+    if (status.unpushedKnown)
+        showUnpushedChanges (status.unpushedChanges);
+    updateBanners();
+    resized();
+    repaint();
+}
+
+bool FLintAudioProcessorEditor::daemonSupportsWorkingCopy() const
+{
+    return audioProcessor.getDaemonClient().getLastHealth().hasFeature ("working_copy_pull");
+}
+
+juce::String FLintAudioProcessorEditor::defaultCheckoutDir() const
+{
+    auto binding = audioProcessor.getLocalBinding();
+    if (binding.has_value() && binding->pullOutDir.isNotEmpty())
+        return binding->pullOutDir;
+    juce::String name = sessionState.has_value() ? sessionState->session.displayTitle() : juce::String();
+    if (name.trim().isEmpty() && binding.has_value())
+        name = binding->sessionId.substring (0, 8);
+    return juce::File::getSpecialLocation (juce::File::userDocumentsDirectory)
+        .getChildFile ("FLint")
+        .getChildFile (juce::File::createLegalFileName (name.trim()))
+        .getFullPathName();
+}
+
+void FLintAudioProcessorEditor::updateBanners()
+{
+    for (auto* b : { &undoneBanner, &reloadBanner, &copyBanner, &newVersionBanner, &linkBanner })
+        b->setVisible (false);
+
+    const bool connected = (connState == DaemonClient::ConnectionState::Connected);
+    const auto binding   = audioProcessor.getLocalBinding();
+
+    if (! binding.has_value())
+    {
+        if (connected && ! linkBannerHidden && ! linkableBindings.empty() && ! showSettingsOverSetup)
+            linkBanner.show ("Is this a project you already use with FLint, for example one FLint pulled? "
+                             "Link this FLint to it to keep working in that session.",
+                             palette::branchCyan,
+                             "Choose project...", [this] { handleLinkMenu(); },
+                             "Hide", [this]
+                             {
+                                 linkBannerHidden = true;
+                                 updateBanners();
+                                 resized();
+                                 repaint();
+                             });
+        return;
+    }
+
+    const auto shortOf  = [] (const juce::String& id) { return "#" + id.substring (0, 8); };
+    const auto fileName = juce::File (binding->flpPath).getFileName();
+
+    if (const auto undone = audioProcessor.getUndonePull(); undone.has_value())
+    {
+        const bool wasRestore  = undone->restoreBackupId.isNotEmpty();
+        const juce::String what = wasRestore ? juce::String ("the restored backup") : shortOf (undone->snapshotId);
+        undoneBanner.show ("FL Studio saved the old project over " + what + ". Put " + what
+                               + " back, or keep the project you just saved?",
+                           palette::danger,
+                           wasRestore ? juce::String ("Restore backup") : "Restore " + shortOf (undone->snapshotId),
+                           [this, u = *undone] { handleRestoreUndone (u); },
+                           "Keep mine", [this] { handleKeepMine(); });
+    }
+    else if (projectStatus.has_value() && projectStatus->reloadRequired.active)
+    {
+        const auto& pending      = projectStatus->reloadRequired;
+        const bool restored      = pending.reason == "restore";
+        const bool firstCheckout = pending.backupId.isEmpty() && ! restored;
+        juce::String msg;
+        if (firstCheckout)
+            msg << "FLint downloaded " << shortOf (pending.snapshotId) << " as " << fileName
+                << ". Open it in FL Studio to start working on it.";
+        else if (restored)
+            msg << "Your project file was restored from a backup. Reload it in FL Studio to see it.";
+        else
+            msg << "Your project file was updated to " << shortOf (pending.snapshotId)
+                << ". Reload it in FL Studio to see the changes.";
+        if (! firstCheckout)
+            msg << " If FL Studio asks to save, choose No: your previous file is backed up.";
+        if (projectStatus->flintSaved.has_value() && ! *projectStatus->flintSaved)
+            msg << " This version has no FLint in it: after opening it, add FLint and use 'Choose project...' to link it.";
+        reloadBanner.show (msg, palette::online,
+                           firstCheckout ? "Open in FL Studio" : "Reload now", [this] { handleReloadNow(); },
+                           "Dismiss", [this] { handleDismissReload(); });
+    }
+
+    if (const auto copy = audioProcessor.getDetectedCopy(); copy.isNotEmpty())
+    {
+        const auto copyName = juce::File (copy).getFileName();
+        copyBanner.show ("This project was saved as " + copyName + ". Use " + copyName
+                             + " from now on, so Push and Pull work with the new file?",
+                         palette::branchCyan,
+                         "Use the copy", [this, copy]
+                         {
+                             audioProcessor.updateBoundFlpPath (copy);
+                             flpPathEditor.setText (copy, false);
+                             audioProcessor.clearDetectedCopy();
+                             refreshSessionState();
+                         },
+                         "Keep " + fileName, [this] { audioProcessor.clearDetectedCopy(); });
+    }
+
+    // Newer versions are offered, never downloaded by themselves.
+    if (! undoneBanner.isVisible() && ! reloadBanner.isVisible()
+        && sessionState.has_value() && ! sessionState->snapshots.empty())
+    {
+        juce::String latestId, msg;
+        if (binding->flpPath.isEmpty())
+        {
+            const auto& latest = sessionState->snapshots.back();
+            const int n        = (int) sessionState->snapshots.size();
+            latestId = latest.id;
+            msg << "This session has " << n << (n == 1 ? " version" : " versions") << ". Pull the latest ("
+                << shortOf (latest.id) << (latest.author.isNotEmpty() ? " from " + latest.author : juce::String())
+                << ") into " << defaultCheckoutDir() << "?";
+        }
+        else if (projectStatus.has_value() && projectStatus->behindLatest && projectStatus->latestSnapshotId.isNotEmpty())
+        {
+            latestId = projectStatus->latestSnapshotId;
+            msg << "New version " << shortOf (latestId)
+                << (projectStatus->latestAuthor.isNotEmpty() ? " from " + projectStatus->latestAuthor : juce::String())
+                << ". Pull it into your project?";
+        }
+        if (latestId.isNotEmpty() && latestId != hiddenNewVersionId)
+            newVersionBanner.show (msg, palette::branchCyan,
+                                   "Pull latest", [this, latestId] { handlePull (latestId); },
+                                   "Not now", [this, latestId]
+                                   {
+                                       hiddenNewVersionId = latestId;
+                                       updateBanners();
+                                       resized();
+                                       repaint();
+                                   });
+    }
 }
 
 void FLintAudioProcessorEditor::handleSync (bool all)
@@ -1700,6 +2398,7 @@ void FLintAudioProcessorEditor::updateHeaderAndVisibility()
         rotateBtn.setEnabled (connected && writable);
     }
     updateJobUiState();
+    backupsBtn.setVisible (isBound && binding->flpPath.isNotEmpty() && daemonSupportsWorkingCopy());
 
     createSubmitBtn.setEnabled (connected);
     joinSubmitBtn.setEnabled (connected);
@@ -1713,6 +2412,7 @@ void FLintAudioProcessorEditor::updateHeaderAndVisibility()
     settingsContent.daemonVersionText = health.daemonVersion.isNotEmpty() ? ("v" + health.daemonVersion) : juce::String();
     settingsContent.repaint();
 
+    updateBanners();
     resized();
     repaint();
 }
@@ -1887,7 +2587,7 @@ void FLintAudioProcessorEditor::paint (juce::Graphics& g)
     if (toastVisible)
     {
         int toastH = toastHasPullActions ? 62 : 36;
-        juce::Rectangle<int> banner (10, y, getWidth() - 20, toastH);
+        juce::Rectangle<int> banner (10, toastTop, getWidth() - 20, toastH);
         g.setColour (toastColour.withAlpha (0.15f));
         g.fillRoundedRectangle (banner.toFloat(), 6.0f);
         g.setColour (toastColour.withAlpha (0.65f));
@@ -1940,6 +2640,16 @@ void FLintAudioProcessorEditor::resized()
         y += 62;
     }
 
+    for (auto* b : { &undoneBanner, &reloadBanner, &copyBanner, &newVersionBanner, &linkBanner })
+    {
+        if (! b->isVisible())
+            continue;
+        const int h = b->heightForWidth (getWidth() - 20);
+        b->setBounds (10, y, getWidth() - 20, h);
+        y += h + 6;
+    }
+
+    toastTop = y;
     if (toastVisible)
     {
         int toastH = toastHasPullActions ? 62 : 36;
@@ -2005,6 +2715,11 @@ void FLintAudioProcessorEditor::resized()
         auto flpRow = area.removeFromTop (28);
         flpBrowseBtn.setBounds (flpRow.removeFromRight (82));
         flpRow.removeFromRight (6);
+        if (backupsBtn.isVisible())
+        {
+            backupsBtn.setBounds (flpRow.removeFromRight (82));
+            flpRow.removeFromRight (6);
+        }
         flpPathEditor.setBounds (flpRow);
 
         area.removeFromTop (6);

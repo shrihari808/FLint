@@ -93,6 +93,17 @@ public:
                                bool shouldDrawButtonAsHighlighted,
                                bool shouldDrawButtonAsDown) override
     {
+        if (button.getProperties()["flintLink"])
+        {
+            // Link style: no box, only a faint highlight under the mouse.
+            if (button.isEnabled() && (shouldDrawButtonAsHighlighted || shouldDrawButtonAsDown))
+            {
+                g.setColour (palette::bgElevated.withAlpha (shouldDrawButtonAsDown ? 0.9f : 0.6f));
+                g.fillRoundedRectangle (button.getLocalBounds().toFloat().reduced (0.5f), 6.0f);
+            }
+            return;
+        }
+
         auto bounds = button.getLocalBounds().toFloat().reduced (0.5f);
         auto base = backgroundColour;
 
@@ -114,8 +125,10 @@ public:
         }
     }
 
-    juce::Font getTextButtonFont (juce::TextButton&, int buttonHeight) override
+    juce::Font getTextButtonFont (juce::TextButton& button, int buttonHeight) override
     {
+        if (button.getProperties()["flintLink"])
+            return juce::Font (juce::FontOptions (juce::jmin (12.0f, (float) buttonHeight * 0.55f), juce::Font::underlined));
         return juce::Font (juce::FontOptions (juce::jmin (13.0f, (float) buttonHeight * 0.58f), juce::Font::bold));
     }
 
@@ -199,6 +212,15 @@ inline void styleSecondaryButton (juce::TextButton& b)
 {
     b.setColour (juce::TextButton::buttonColourId, palette::bgElevated);
     b.setColour (juce::TextButton::textColourOffId, palette::textPrimary);
+}
+
+/** Low-emphasis action drawn as underlined text, for a choice that must not compete with the
+    main button next to it (e.g. "Open a copy" next to "Pull"). */
+inline void styleLinkButton (juce::TextButton& b)
+{
+    b.getProperties().set ("flintLink", true);
+    b.setColour (juce::TextButton::buttonColourId, juce::Colours::transparentBlack);
+    b.setColour (juce::TextButton::textColourOffId, palette::textSecondary);
 }
 
 } // namespace flint

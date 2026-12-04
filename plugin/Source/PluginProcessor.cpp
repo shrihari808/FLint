@@ -321,6 +321,8 @@ void FLintAudioProcessor::updateBoundFlpPath (const juce::String& flpPath)
 
 void FLintAudioProcessor::unbindSession()
 {
+    undonePull.reset();
+    detectedCopyPath.clear();
     juce::String oldId;
     {
         const juce::ScopedLock sl (bindingLock);
@@ -344,6 +346,47 @@ void FLintAudioProcessor::daemonConnectionChanged (flint::DaemonClient::Connecti
         return;
     registerBindingWithDaemon();
     adoptBindingFromDaemon();
+}
+
+bool FLintAudioProcessor::isAboutThisProject (const flint::DaemonEvent& event) const
+{
+    const auto binding = getLocalBinding();
+    if (! binding.has_value() || event.sessionId != binding->sessionId)
+        return false;
+    // Several FLint instances can share a project file: match the file as well as the id.
+    return event.bindingId == binding->bindingId
+        || (binding->flpPath.isNotEmpty() && event.flpPath.isNotEmpty()
+            && juce::File (event.flpPath) == juce::File (binding->flpPath));
+}
+
+void FLintAudioProcessor::daemonEventReceived (const flint::DaemonEvent& event)
+{
+    if (event.type == flint::DaemonEvent::Type::PullOverwritten && isAboutThisProject (event))
+    {
+        undonePull = UndonePull { event.snapshotId, event.restoreBackupId };
+        sendChangeMessage();
+    }
+    else if (event.type == flint::DaemonEvent::Type::ProjectCopyDetected && isAboutThisProject (event))
+    {
+        detectedCopyPath = event.copyFlpPath;
+        sendChangeMessage();
+    }
+}
+
+void FLintAudioProcessor::clearUndonePull()
+{
+    if (! undonePull.has_value())
+        return;
+    undonePull.reset();
+    sendChangeMessage();
+}
+
+void FLintAudioProcessor::clearDetectedCopy()
+{
+    if (detectedCopyPath.isEmpty())
+        return;
+    detectedCopyPath.clear();
+    sendChangeMessage();
 }
 
 void FLintAudioProcessor::registerBindingWithDaemon()

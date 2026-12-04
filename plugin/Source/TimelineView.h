@@ -112,7 +112,7 @@ public:
     struct Callbacks
     {
         std::function<void (const SnapshotInfo&)> onPull;
-        std::function<void (const SnapshotInfo&)> onContinueFrom;
+        std::function<void (const SnapshotInfo&)> onOpenCopy;
         std::function<void (const SnapshotInfo&)> onSelectBase;
         std::function<void (const SnapshotInfo&, float /*seekNorm*/, bool /*fromPlayButton*/)> onAudition;
     };
@@ -204,7 +204,7 @@ public:
         repaint();
     }
 
-    /** Disable Pull / Continue from here on every card while a job runs (or the daemon is away),
+    /** Disable Pull / Open a copy on every card while a job runs (or the daemon is away),
         so a double click can't start a second pull. */
     void setActionsEnabled (bool enabled)
     {
@@ -360,6 +360,8 @@ private:
             h += diffLines * 16 + 6;
         if (! r.snapshot.missingSamples.isEmpty())
             h += 22;
+        if (r.snapshot.flintSaved.has_value() && ! *r.snapshot.flintSaved)
+            h += 20;
         return juce::jmax (96, h);
     }
 
@@ -370,12 +372,12 @@ private:
             : data (rowData), callbacks (cbs)
         {
             styleSecondaryButton (pullBtn);
-            styleSecondaryButton (continueBtn);
+            styleLinkButton (openCopyBtn);
             styleSecondaryButton (baseBtn);
             stylePrimaryButton (playBtn);
 
-            pullBtn.setTooltip ("Download this version into a new folder");
-            continueBtn.setTooltip ("Pull this version and set it as your active project folder");
+            pullBtn.setTooltip ("Update your project file to this version. Your current file is backed up first.");
+            openCopyBtn.setTooltip ("Download this version into a separate new folder. Your project is not changed.");
             baseBtn.setTooltip ("Use this version as the explicit parent for your next Push");
             playBtn.setTooltip ("Audition this version's loudness-matched audio preview");
 
@@ -384,10 +386,10 @@ private:
                 if (callbacks.onPull)
                     callbacks.onPull (data.snapshot);
             };
-            continueBtn.onClick = [this]()
+            openCopyBtn.onClick = [this]()
             {
-                if (callbacks.onContinueFrom)
-                    callbacks.onContinueFrom (data.snapshot);
+                if (callbacks.onOpenCopy)
+                    callbacks.onOpenCopy (data.snapshot);
             };
             baseBtn.onClick = [this]()
             {
@@ -408,7 +410,7 @@ private:
             };
 
             addAndMakeVisible (pullBtn);
-            addAndMakeVisible (continueBtn);
+            addAndMakeVisible (openCopyBtn);
             if (writable)
                 addAndMakeVisible (baseBtn);
 
@@ -422,7 +424,7 @@ private:
         void setActionsEnabled (bool enabled)
         {
             pullBtn.setEnabled (enabled);
-            continueBtn.setEnabled (enabled);
+            openCopyBtn.setEnabled (enabled);
         }
 
         void updateAuditionState (const juce::String& activeSnapshotId, bool playing, bool loading, float normPos)
@@ -447,13 +449,12 @@ private:
             auto bottom = inner.removeFromBottom (24);
 
             pullBtn.setBounds (bottom.removeFromLeft (56));
-            bottom.removeFromLeft (6);
-            continueBtn.setBounds (bottom.removeFromLeft (118));
             if (baseBtn.isVisible())
             {
                 bottom.removeFromLeft (6);
                 baseBtn.setBounds (bottom.removeFromLeft (86));
             }
+            openCopyBtn.setBounds (bottom.removeFromRight (juce::jmin (bottom.getWidth(), 92)));
 
             if (data.snapshot.hasPreview)
             {
@@ -556,13 +557,23 @@ private:
                                    + " sample(s) missing on pusher's disk";
                 g.drawText (msg, warnRow, juce::Justification::centredLeft, true);
             }
+
+            if (data.snapshot.flintSaved.has_value() && ! *data.snapshot.flintSaved)
+            {
+                area.removeFromTop (2);
+                auto row = area.removeFromTop (18);
+                g.setFont (juce::Font (juce::FontOptions (11.5f)));
+                g.setColour (palette::warning.withAlpha (0.85f));
+                g.drawText ("Saved without FLint: add FLint again after opening this version",
+                            row, juce::Justification::centredLeft, true);
+            }
         }
 
     private:
         RowData data;
         Callbacks callbacks;
         juce::TextButton pullBtn     { "Pull" };
-        juce::TextButton continueBtn { "Continue from here" };
+        juce::TextButton openCopyBtn { "Open a copy" };
         juce::TextButton baseBtn     { "Set as Base" };
         juce::TextButton playBtn     { "Play" };
         WaveformStrip waveform;

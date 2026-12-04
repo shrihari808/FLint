@@ -98,9 +98,28 @@ public:
     void updateBoundFlpPath (const juce::String& flpPath);
     void unbindSession();
 
+    /** FL Studio saved the old project over a pull or restore (`pull_overwritten`). Kept here,
+        not in the editor, so the warning survives closing the FLint window. Message thread. */
+    struct UndonePull
+    {
+        juce::String snapshotId;       // the version that was pulled (empty after a restore)
+        juce::String restoreBackupId;  // the backup that was restored, when a restore was undone
+    };
+    std::optional<UndonePull> getUndonePull() const { return undonePull; }
+    void clearUndonePull();
+
+    /** A copy of this project saved next to it with Save As (`project_copy_detected`). */
+    juce::String getDetectedCopy() const { return detectedCopyPath; }
+    void clearDetectedCopy();
+
 private:
     // flint::DaemonClient::Listener: (re)register the binding whenever the daemon connects.
     void daemonConnectionChanged (flint::DaemonClient::ConnectionState state, const juce::String& detail) override;
+    void daemonEventReceived (const flint::DaemonEvent& event) override;
+    bool isAboutThisProject (const flint::DaemonEvent& event) const;
+
+    std::optional<UndonePull> undonePull;  // message thread only
+    juce::String detectedCopyPath;         // message thread only
 
     /** Tells the daemon about this instance's binding (PUT /bindings/{id}) so it watches the
         .flp and sends `flp_modified_on_disk` after each save. No-op until a .flp path is known

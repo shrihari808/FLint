@@ -52,7 +52,24 @@ private:
     void handleJoinSession();
     void handleBindExistingSession();
     void handlePush();
-    void handlePull (const flint::SnapshotInfo& snap, bool continueFromHere);
+    void startPush();
+    // Pull updates the bound project in place (asking first when it has unpushed changes);
+    // "Open a copy" downloads into a separate folder and leaves the project alone.
+    void handlePull (const juce::String& snapshotId);
+    void handleOpenCopy (const juce::String& snapshotId);
+    void startWorkingCopyPull (const juce::String& snapshotId);
+    void startCopyPull (const juce::String& snapshotId);
+    void handleReloadNow();
+    void handleDismissReload();
+    void handleRestoreUndone (const FLintAudioProcessor::UndonePull& undone);
+    void handleKeepMine();
+    void handleBackupsMenu();
+    void handleLinkMenu();
+    void refreshLinkableBindings();
+    void applyProjectStatus (const flint::ProjectStatus& status);
+    void updateBanners();
+    bool daemonSupportsWorkingCopy() const;
+    juce::String defaultCheckoutDir() const;
     void handleSync (bool all);
     void handlePrune (bool dryRun);
     void handleShare (bool readOnly);
@@ -135,6 +152,27 @@ private:
         void paint (juce::Graphics& g) override;
     };
 
+    /** A message with one or two actions, stacked under the header (reload, new version...). */
+    class ActionBanner : public juce::Component
+    {
+    public:
+        ActionBanner();
+        void show (const juce::String& message, juce::Colour colour,
+                   const juce::String& primaryText, std::function<void()> primaryAction,
+                   const juce::String& secondaryText = {}, std::function<void()> secondaryAction = nullptr);
+        int heightForWidth (int width) const;
+        void paint (juce::Graphics& g) override;
+        void resized() override;
+
+    private:
+        juce::TextLayout layoutFor (int width) const;
+
+        juce::String message;
+        juce::Colour colour { flint::palette::accent };
+        juce::TextButton primary, secondary;
+        std::function<void()> onPrimary, onSecondary;
+    };
+
     // -------------------------------------------------------------------------
     // Core state
     // -------------------------------------------------------------------------
@@ -162,7 +200,17 @@ private:
     // Job tracking
     juce::String activeJobId;          // job the daemon is running for us, until it finishes
     bool jobRequestPending = false;    // request sent, job id not back yet
-    bool pendingContinueOnPull = false;
+    bool pendingWorkingCopyPull = false;   // the running pull updates this project in place
+    juce::String pullAfterPushSnapshotId;  // "Push mine first": pull this once the push succeeds
+    bool pushCheckPending = false;         // asking the daemon whether FLint is saved before a push
+
+    // Working copy (daemon feature "working_copy_pull")
+    std::optional<flint::ProjectStatus> projectStatus;  // last GET /bindings/{id} for this instance
+    juce::String hiddenNewVersionId;        // "Not now": hidden until a newer version arrives
+    bool linkBannerHidden = false;
+    std::vector<flint::BindingInfo> linkableBindings;   // projects FLint pulled on this computer
+    ActionBanner undoneBanner, reloadBanner, copyBanner, newVersionBanner, linkBanner;
+    int toastTop = 0;                       // set by resized(), used by paint()
 
     // Toast / Post-pull action state
     juce::String toastMessage;
@@ -224,6 +272,7 @@ private:
     juce::Component timelineTab;
     juce::TextEditor flpPathEditor;
     juce::TextButton flpBrowseBtn    { "Browse..." };
+    juce::TextButton backupsBtn      { "Backups..." };
     UnpushedBanner unpushedBanner;
     juce::TextEditor pushNoteEditor;
     juce::TextButton clearBaseBtn    { "Clear base" };
