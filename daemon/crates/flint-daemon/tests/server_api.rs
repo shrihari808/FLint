@@ -1382,3 +1382,84 @@ async fn reload_state_undone_pulls_and_restore() {
     server.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn watcher_retries_missing_folders_and_reports_save_as_copies() {
+    let base = temp_base("watch_retry");
+    let project = base.join("Song");
+    std::fs::create_dir_all(&project).unwrap();
+    let flp = project.join("song.flp");
+    let mine = "beefbeefbeefbeefbeefbeefbeefbeef";
+    std::fs::write(&flp, with_flint_state(build_test_flp(124_000, &[]), mine)).unwrap();
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let config = || {
+        let mut config = ServerConfig::new(base.join("daemon"));
+        config.port = Some(0);
+        config.network = NetworkMode::LocalOnly;
+        config.write_info_file = false;
+        config.scan_plugins = false;
+        config.watch_debounce = Duration::from_millis(200);
+        config.watch_retry = Duration::from_millis(300);
+        config
+    };
+    let server = server::start(config()).await.expect("start server");
+    let client = Client::new(&server);
+    let mut events = client.events().await;
+    let (_, created) = client.post("/sessions", json!({"name": "Song"})).await;
+    let sid = created["session_id"].as_str().unwrap().to_string();
+    let (status, _) = client
+        .send(
+            reqwest::Method::PUT,
+            &format!("/bindings/{mine}"),
+            json!({"session_id": sid, "flp_path": flp}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    push_and_wait(&client, &sid, &flp, "v1").await;
+
+    // Save As into the same folder: FLint (with this binding) is saved in the copy.
+    let copy = project.join("song v2.flp");
+    std::fs::write(&copy, with_flint_state(build_test_flp(126_000, &[]), mine)).unwrap();
+    let found = wait_event(&mut events, 15, "project_copy_detected", |e| {
+        e["type"] == "project_copy_detected"
+    })
+    .await;
+    assert_eq!(found["binding_id"], mine);
+    assert_eq!(found["session_id"], sid.as_str());
+    assert_eq!(found["copy_flp"], json!(copy));
+    assert_eq!(found["bound_flp"], json!(flp));
+    // Reported once per copy, and never for an unrelated project.
+    std::fs::write(&copy, with_flint_state(build_test_flp(127_000, &[]), mine)).unwrap();
+    std::fs::write(project.join("other.flp"), build_test_flp(90_000, &[])).unwrap();
+    expect_no_event(&mut events, 1500, "a second copy report", |e| {
+        e["type"] == "project_copy_detected"
+    })
+    .await;
+
+    // The project folder disappears while the daemon is stopped (a drive not plugged in)...
+    server.shutdown().await.expect("shutdown");
+    let moved = base.join("Song (away)");
+    std::fs::rename(&project, &moved).unwrap();
+    let server = server::start(config()).await.expect("restart server");
+    let client = Client::new(&server);
+    let mut events = client.events().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // ...and comes back: it is watched again without restarting or rebinding.
+    std::fs::rename(&moved, &project).unwrap();
+    wait_event(&mut events, 15, "status once watched again", |e| {
+        e["type"] == "flp_modified_on_disk" && e["binding_id"] == mine
+    })
+    .await;
+    std::fs::write(&flp, with_flint_state(build_test_flp(140_000, &[]), mine)).unwrap();
+    let saved = wait_event(&mut events, 15, "a save after the folder came back", |e| {
+        e["type"] == "flp_modified_on_disk"
+            && e["binding_id"] == mine
+            && e["diff_summary"].to_string().contains("140")
+    })
+    .await;
+    assert_eq!(saved["session_id"], sid.as_str());
+
+    server.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&base);
+}

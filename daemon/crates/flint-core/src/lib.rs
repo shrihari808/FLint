@@ -359,6 +359,15 @@ pub enum DaemonEvent {
         restore_backup_id: Option<String>,
         flp_path: String,
     },
+    /// A `.flp` that is not bound was saved next to a bound project and has that project's
+    /// FLint saved in it (Save As, or a copy). Push still uploads the bound file, so the plugin
+    /// offers to switch the binding to the copy.
+    ProjectCopyDetected {
+        session_id: String,
+        binding_id: String,
+        bound_flp: String,
+        copy_flp: String,
+    },
     /// A job started or finished. Carries the full job, including its output or error.
     JobUpdated {
         // Boxed: a job carries its full output, much larger than the other events.

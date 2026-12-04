@@ -93,6 +93,9 @@ pub struct ServerConfig {
     pub watch_debounce: Duration,
     /// How often connected peers are checked; a peer missing 3 checks in a row is offline.
     pub heartbeat_interval: Duration,
+    /// How often bound projects whose folder could not be watched (a missing drive, a folder
+    /// renamed back) are tried again.
+    pub watch_retry: Duration,
 }
 
 impl ServerConfig {
@@ -108,6 +111,7 @@ impl ServerConfig {
             autostart: Autostart::for_current_user(),
             watch_debounce: Duration::from_millis(500),
             heartbeat_interval: Duration::from_secs(10),
+            watch_retry: Duration::from_secs(30),
         }
         .with_default_log_dir()
     }
@@ -223,6 +227,8 @@ pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
         settings: Mutex::new(StoredSettings::load(&config.data_dir)),
         watcher,
         last_saved: Mutex::new(HashMap::new()),
+        unwatched: Mutex::new(HashSet::new()),
+        copies_reported: Mutex::new(HashSet::new()),
         syncing: Mutex::new(HashMap::new()),
         heartbeat_misses: Mutex::new(HashMap::new()),
         prefetching: Mutex::new(HashMap::new()),
@@ -242,6 +248,9 @@ pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
             &state,
             async move { debounce_saves(st, saves, delay).await },
         );
+        let st = state.clone();
+        let every = config.watch_retry;
+        spawn_task(&state, async move { retry_unwatched(st, every).await });
     }
     // Presence heartbeat and download progress.
     {
@@ -373,6 +382,10 @@ struct AppState {
     /// binding_id -> (size, modified time) of the `.flp` when last reported, to skip
     /// notifications that don't change the file.
     last_saved: Mutex<HashMap<String, (u64, Option<std::time::SystemTime>)>>,
+    /// Bindings whose folder could not be watched; tried again every `watch_retry`.
+    unwatched: Mutex<HashSet<String>>,
+    /// "binding_id|copy path" already reported as a copy (reported once per copy).
+    copies_reported: Mutex<HashSet<String>>,
     /// session_id -> peers this daemon is downloading from right now.
     syncing: Mutex<HashMap<String, HashSet<String>>>,
     /// (session_id, node_id) -> consecutive heartbeat checks the peer was not connected.
@@ -1657,25 +1670,66 @@ async fn delete_binding(
         w.unwatch(&binding_id);
     }
     state.last_saved.lock().unwrap().remove(&binding_id);
+    state.unwatched.lock().unwrap().remove(&binding_id);
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// Watch a binding's `.flp` and remember its current size/time (so only real saves count).
-fn start_watching(state: &AppState, binding: &Binding) {
+/// Returns false when the folder could not be watched (it is then tried again later).
+fn start_watching(state: &AppState, binding: &Binding) -> bool {
+    let mut watching = true;
     if let Some(w) = &state.watcher {
-        if let Err(err) = w.watch(&binding.binding_id, &binding.flp_path) {
-            tracing::warn!(
-                "cannot watch {} for binding {}: {err}",
-                binding.flp_path.display(),
-                binding.binding_id
-            );
+        let mut unwatched = state.unwatched.lock().unwrap();
+        match w.watch(&binding.binding_id, &binding.flp_path) {
+            Ok(()) => {
+                unwatched.remove(&binding.binding_id);
+            }
+            Err(err) => {
+                if unwatched.insert(binding.binding_id.clone()) {
+                    tracing::warn!(
+                        "cannot watch {} for binding {} (will retry): {err}",
+                        binding.flp_path.display(),
+                        binding.binding_id
+                    );
+                }
+                watching = false;
+            }
         }
     }
+    // The binding moved: copies of the old file may be reported again.
+    let prefix = format!("{}|", binding.binding_id);
+    state
+        .copies_reported
+        .lock()
+        .unwrap()
+        .retain(|k| !k.starts_with(&prefix));
     state
         .last_saved
         .lock()
         .unwrap()
         .insert(binding.binding_id.clone(), file_stamp(&binding.flp_path));
+    watching
+}
+
+/// Try again to watch bound projects whose folder was missing, and report their status once
+/// they can be watched (the plugin then sees "unpushed changes" again).
+async fn retry_unwatched(state: Arc<AppState>, every: Duration) {
+    let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let ids: Vec<String> = state.unwatched.lock().unwrap().iter().cloned().collect();
+        for id in ids {
+            let Some(binding) = state.bindings.get(&id) else {
+                state.unwatched.lock().unwrap().remove(&id);
+                continue;
+            };
+            if start_watching(&state, &binding) {
+                tracing::info!("watching {} again", binding.flp_path.display());
+                report_project_status(&state, binding).await;
+            }
+        }
+    }
 }
 
 fn file_stamp(path: &FsPath) -> (u64, Option<std::time::SystemTime>) {
@@ -1778,7 +1832,16 @@ async fn debounce_saves(
             changed = changes.recv() => {
                 let Some(path) = changed else { break };
                 if let Some(w) = &state.watcher {
-                    for id in w.bindings_for(&path) {
+                    let ids = w.bindings_for(&path);
+                    let is_flp = path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("flp"));
+                    if ids.is_empty() && is_flp {
+                        // Another project file in a watched folder: maybe a Save As copy.
+                        let key = format!("{COPY_KEY}{}", path.to_string_lossy());
+                        due.insert(key, tokio::time::Instant::now() + delay);
+                    }
+                    for id in ids {
                         due.insert(id, tokio::time::Instant::now() + delay);
                     }
                 }
@@ -1794,10 +1857,79 @@ async fn debounce_saves(
                     due.iter().filter(|(_, at)| **at <= now).map(|(id, _)| id.clone()).collect();
                 for id in ready {
                     due.remove(&id);
-                    on_flp_saved(&state, &id).await;
+                    match id.strip_prefix(COPY_KEY) {
+                        Some(path) => check_for_copy(&state, FsPath::new(path)),
+                        None => on_flp_saved(&state, &id).await,
+                    }
                 }
             }
         }
+    }
+}
+
+/// Prefix of debounce keys for unbound `.flp` files (binding ids never contain ':').
+const COPY_KEY: &str = "copy:";
+
+/// An unbound `.flp` was saved in a watched folder. If it has the FLint of a bound project in
+/// it and is newer than that project's file, it is a Save As copy (or a duplicate): tell the
+/// plugin, once per copy.
+fn check_for_copy(state: &AppState, path: &FsPath) {
+    if state
+        .watcher
+        .as_ref()
+        .is_some_and(|w| !w.bindings_for(path).is_empty())
+    {
+        return; // bound in the meantime (e.g. a first checkout)
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return;
+    };
+    let Ok(instances) = flint_flp::flint_instances(&bytes) else {
+        return;
+    };
+    let copy_time = file_stamp(path).1;
+    for instance in instances {
+        let Some(binding) = state.bindings.get(&instance.binding_id) else {
+            continue;
+        };
+        let bound_time = file_stamp(&binding.flp_path).1;
+        let newer = match (copy_time, bound_time) {
+            (Some(copy), Some(bound)) => copy >= bound,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if !newer {
+            continue;
+        }
+        let key = format!("{}|{}", binding.binding_id, path.to_string_lossy());
+        if !state.copies_reported.lock().unwrap().insert(key) {
+            continue;
+        }
+        state.emit(DaemonEvent::ProjectCopyDetected {
+            session_id: binding.session_id.clone(),
+            binding_id: binding.binding_id.clone(),
+            bound_flp: binding.flp_path.to_string_lossy().to_string(),
+            copy_flp: user_facing_copy_path(&binding.flp_path, path)
+                .to_string_lossy()
+                .to_string(),
+        });
+    }
+}
+
+/// The watcher reports resolved paths (`\\?\C:\...` on Windows). A copy in the bound
+/// project's own folder is spelled like the bound path instead, so the plugin can show it and
+/// bind it as it is.
+fn user_facing_copy_path(bound_flp: &FsPath, copy: &FsPath) -> PathBuf {
+    let same_folder = match (bound_flp.parent(), copy.parent()) {
+        (Some(a), Some(b)) => match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        },
+        _ => false,
+    };
+    match (same_folder, bound_flp.parent(), copy.file_name()) {
+        (true, Some(dir), Some(name)) => dir.join(name),
+        _ => copy.to_path_buf(),
     }
 }
 
