@@ -109,4 +109,4 @@ Part A retests the beta.1 backlog (#1 to #7, see [../v0.3.0-beta.1/TESTING_LOG.m
 |---|---|---|---|---|
 | | | | | |
 
-Already planned for `v0.3.0-beta.3`: the Git-style Pull redesign (beta.1 #8: pull in place, same FL Studio window, auto-binding), duplicated or Saved As projects sharing one binding, the save watcher not retrying a missing bound folder, the plugin's single HTTP thread, and display-name spoofing between peers.
+Done in `v0.3.0-beta.3` (see [../v0.3.0-beta.3/TESTING_LOG.md](../v0.3.0-beta.3/TESTING_LOG.md)): the Git-style Pull redesign (beta.1 #8: pull in place, same FL Studio window, auto-binding), duplicated or Saved As projects sharing one binding, the save watcher not retrying a missing bound folder, the plugin's single HTTP thread, and display-name spoofing between peers.

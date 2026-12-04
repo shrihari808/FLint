@@ -20,7 +20,7 @@ If you added `%LOCALAPPDATA%\Programs\Common\VST3` as a search path for beta.1, 
 
 1. In the FLint window: enter your name, pick your project's `.flp`, and **Create Session**. The invite ticket is copied to your clipboard; send it to your collaborator.
 2. Your collaborator installs FLint, opens a project, and uses **Join Session** with the ticket.
-3. Save in FL Studio (Ctrl/Cmd+S): FLint shows the musical changes since your last push. Click **Push**. Your collaborator sees the new version and can **Pull** it.
+3. Save in FL Studio (Ctrl/Cmd+S): FLint shows the musical changes since your last push. Click **Push**. Your collaborator sees a "New version" prompt and clicks **Pull**: their project is updated in place (their current file is backed up first, and FLint asks before replacing unpushed changes), then **Reload now** opens it in FL Studio. **Open a copy** downloads a version into a separate folder instead.
 
 ## Downloads
 

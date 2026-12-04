@@ -234,7 +234,7 @@ The daemon tries port 47821 and falls back to a free port, so always read the po
 - Every request, including the WebSocket upgrade, needs header `X-FLint-Token: <token>` → else `401 unauthorized`.
 - Any request with an `Origin` header, or a `Host` other than `127.0.0.1:<port>` / `localhost:<port>`, gets `403 forbidden`. This stops web pages (including DNS-rebinding attacks) from using the daemon. The C++ HTTP/WebSocket client must therefore **not send an `Origin` header**.
 
-**Errors.** Every non-2xx response has the body `{ "code": "<code>", "message": "<text for humans>" }`. Codes: `unauthorized` (401), `forbidden` (403), `bad_request` (400), `invalid_ticket` (400), `not_found` (404), `session_not_found` (404), `snapshot_not_found` (404), `parse_error` (422, `.flp` could not be parsed), `blobs_unavailable` (503, no online peer has the files), `internal` (500).
+**Errors.** Every non-2xx response has the body `{ "code": "<code>", "message": "<text for humans>" }`. Codes: `unauthorized` (401), `forbidden` (403), `bad_request` (400), `invalid_ticket` (400), `not_found` (404), `session_not_found` (404), `snapshot_not_found` (404), `parse_error` (422, `.flp` could not be parsed), `job_busy` (409, e.g. a push while a pull replaces the same session's project file, or a restore while either runs), `blobs_unavailable` (503, no online peer has the files), `internal` (500).
 
 **Jobs.** Push, pull, sync and join can take seconds to minutes, so they return `{ "job_id": "..." }` at once. The outcome arrives as a `job_updated` event, or by polling `GET /jobs/{id}`:
 ```json
@@ -249,7 +249,7 @@ Request validation (unknown session, bad path) still fails synchronously with an
 
 | Method & path | Body | Response |
 |---|---|---|
-| `GET /health` | | `{ daemon_version, api_version, node_id, uptime_secs }` |
+| `GET /health` | | `{ daemon_version, api_version, node_id, uptime_secs, features }`. `features` lists optional abilities: `"working_copy_pull"` (0.3.0-beta.3) means the daemon supports `binding_id` on pull and the backup, restore and reload-state endpoints. Older daemons omit the field. |
 | `GET /profile` | | `{ display_name, saved }` (`saved: false` = OS user name fallback) |
 | `PUT /profile` | `{ display_name }` | same as GET |
 | `GET /sessions` | | `[{ session_id, meta: { name, created_by, created_at } \| null, writable }]` |
@@ -257,7 +257,7 @@ Request validation (unknown session, bad path) still fails synchronously with an
 | `POST /sessions/join` | `{ ticket }` | `{ session_id, job_id }`; the join job waits for the first sync and downloads the newest version's files |
 | `GET /sessions/{id}/state` | | `{ session, peers: [{ node_id, display_name, fl_version, installed_plugin_count, online, is_self, updated_at }], snapshots (oldest first), comments, crate_items, compatibility: [CompatibilityReport] }` (newest snapshot vs every other peer) |
 | `POST /sessions/{id}/push` | `{ flp_path, note?, parent?, preview_audio_path?, preview_peaks? }` | job → `PushResult { snapshot, new_blobs, reused_blobs, total_bytes_ingested, missing_samples, parent_source, diverged_from_latest, latest_snapshot_id }` |
-| `POST /sessions/{id}/pull` | `{ snapshot_id?, out_dir?, wait_secs? (30), rewrite_sample_paths? (true) }` | job → `PullResult { snapshot, output_dir, flp_path, files_written, downloaded_blobs, rewritten_sample_paths, original_flp_path }`. Default `out_dir`: `Documents\FLint\<session name>`. Always a new folder. |
+| `POST /sessions/{id}/pull` | `{ snapshot_id?, out_dir?, wait_secs? (30), rewrite_sample_paths? (true), binding_id? }` | job → `PullResult { snapshot, output_dir, flp_path, files_written, downloaded_blobs, rewritten_sample_paths, original_flp_path, in_place, backup_id, reused_local_samples, flint_instances }`. **Without `binding_id` (copy mode):** a new folder every time; default `out_dir`: `Documents\FLint\<session name>`. **With `binding_id` (working copy, see below):** replaces that binding's `.flp` in place after a backup; when this computer has no such binding yet (first checkout) the project is written into `out_dir` (required, absolute). Conflicts with a running push on the session: `409 job_busy`. |
 | `POST /sessions/{id}/sync` | `{ all?, wait_secs? }` or empty | job → `{ requested, already_local, downloaded, unavailable }` |
 | `POST /sessions/{id}/prune` | `{ keep, dry_run? }` | `{ kept_snapshots, pruned_snapshots, released_blobs, legacy_pinned_blobs, dry_run }` |
 | `POST /sessions/{id}/share` | `{ read_only?, hide_ip? }` or empty | `{ ticket }` |
@@ -266,9 +266,12 @@ Request validation (unknown session, bad path) still fails synchronously with an
 | `POST /sessions/{id}/crate` | `{ file_path, kind: "stem"\|"midi"\|"preset", name?, bpm?, start_bar?, length_bars?, source_track?, peaks? }` | `CrateItem` |
 | `GET /sessions/{id}/blobs/{hash}/path?name=<file name>&wait_secs=<n>` | | `{ path }`: a local copy for playback or drag-out, downloaded first if needed (waits up to `wait_secs`, default 30). Moved under `/sessions/{id}` because the session says which peers to download from. |
 | `GET /bindings` | | `[Binding]`: `{ binding_id, session_id, flp_path, created_at, updated_at }` |
-| `PUT /bindings/{binding_id}` | `{ session_id, flp_path }` | `ProjectStatus` (below). Creates or moves the binding and starts watching the `.flp`. |
+| `PUT /bindings/{binding_id}` | `{ session_id, flp_path, project_opened? }` | `ProjectStatus` (below). Creates or moves the binding and starts watching the `.flp`. `project_opened: true` (sent once, when FL Studio has just loaded the project) clears a pending "reload required". |
 | `GET /bindings/{binding_id}` | | `ProjectStatus`, or `404 not_found` when this computer has no such binding |
 | `DELETE /bindings/{binding_id}` | | `204`; stops watching |
+| `GET /bindings/{binding_id}/backups` | | `[BackupInfo { backup_id, flp_name, base_snapshot_id, reason: "pull"\|"restore", replaced_by, size }]`, newest first. `backup_id` is the creation time in unix milliseconds. |
+| `POST /bindings/{binding_id}/restore` | `{ backup_id }` | `ProjectStatus`. Backs up the current file first (so a restore can be undone), replaces the project with the backup, sets the base to the backup's base and marks a reload as required. `409 job_busy` while a pull or push runs for the session. |
+| `POST /bindings/{binding_id}/reload-state` | `{ action: "keep_local"\|"dismiss" }` | `ProjectStatus`. `keep_local`: FL Studio saved the old project over a pull and the user keeps it; the base goes back to the pre-pull base. `dismiss`: forget the pending reload. |
 | `GET /settings` | | `{ auto_prune_keep, auto_start, auto_start_supported, log_dir }` |
 | `PUT /settings` | `{ auto_prune_keep?, auto_start? }` | same as GET. `auto_prune_keep: 0` turns automatic pruning off. |
 | `GET /jobs` / `GET /jobs/{id}` | | `[JobInfo]` / `JobInfo` |
@@ -288,13 +291,25 @@ Request validation (unknown session, bad path) still fails synchronously with an
 | `events_dropped` | `count` | This client fell behind and missed events: refresh everything |
 | `sync_progress` | `session_id, peer_node_id, files, bytes_done, finished` | Files are downloading (pull, sync, auto-prefetch, blob path). Sent when the source peer changes and at most every 250 ms; `finished: true` at the end. The total size isn't known in advance: show bytes and file count. |
 | `flp_modified_on_disk` | `session_id, binding_id, flp_path, diff_summary` | A bound `.flp` was saved (after 500 ms of quiet), or a push from it finished. `diff_summary` = unpushed changes; empty = nothing to push. |
+| `pull_overwritten` | `session_id, binding_id, snapshot_id, restore_backup_id, flp_path` | After a working-copy pull (or restore), FL Studio saved the project it still had open, writing the old version back. `snapshot_id` = the version that was pulled; `restore_backup_id` = the backup that was restored, when a restore was overwritten. The plugin offers to restore it or keep what was saved. |
+| `project_copy_detected` | `session_id, binding_id, bound_flp, copy_flp` | A newer `.flp` in a watched folder carries a FLint binding of another file there: the project was saved under a new name (Save As). Sent once per copy. A copy saved into a different folder cannot be seen. |
 
 The usual client loop: connect the WebSocket first, then `GET` the state, then refresh the affected session whenever an event names it.
 
 **Project bindings (how a plugin instance finds its session).** The plugin never stores the session ID in the `.flp` (it is a read key, §7). Instead:
 1. The first time a project is linked, the plugin generates a random `binding_id` (a UUID: 8–64 characters of `A-Z a-z 0-9 - _`), saves it in its state (`getStateInformation`), and calls `PUT /bindings/{binding_id}` with the session and the project's `.flp` path.
 2. When the project is opened again, the plugin calls `GET /bindings/{binding_id}`. On this computer it gets the `ProjectStatus` back. On a collaborator's computer the daemon answers `404 not_found`, so the plugin offers "This project was linked to a FLint session on another computer. Join it?" and, after the user joins with a ticket, makes the same `PUT` there.
-3. While bound, the daemon watches the `.flp` (its folder, non-recursively, so FL's `Backup/` autosaves are ignored) and sends `flp_modified_on_disk` after each save.
+3. While bound, the daemon watches the `.flp` (its folder, non-recursively, so FL's `Backup/` autosaves are ignored) and sends `flp_modified_on_disk` after each save. A folder that does not exist yet (e.g. a disconnected drive) is retried every 30 s and on every `PUT`.
+
+**FLint's state inside the `.flp`.** JUCE saves the plugin state as plain text inside the FL plugin-state event (213): `<FLintState version="1" bindingId="..." role="master|track"/>`. The daemon reads every such tag (`flint_flp::flint_instances`, also printed by `flint-daemon inspect <file>`). A push records them in the snapshot manifest as `flint_instances: [{ binding_id, role }]` (missing = pushed by a daemon before 0.3.0-beta.3, unknown; `[]` = saved without FLint), and `ProjectStatus.flint_saved` says whether the bound file has FLint in it.
+
+**Working copy (Pull in place, 0.3.0-beta.3).** The bound project folder is the working copy. A pull with `binding_id`:
+1. copies the current `.flp` to `<project>/.flint/backups/<unix_ms>.flp` with a `.json` sidecar (the newest 20 per file name are kept);
+2. reuses samples already on this computer with the same BLAKE3 hash (the author's path, or the project-relative destination), and never overwrites a different file: a clashing sample goes to `Samples/<hash8>/<name>` and the `.flp` points there;
+3. writes the new `.flp` to a temp file in `.flint/` and renames it over the bound file (the file name is kept), so a locked file leaves the original untouched;
+4. records the new base and a `pending_reload` in `.flint/<session>.json`, binds the requesting id and every FLint id found in the pulled file to it (ids already used by another project are skipped), and re-stamps the watcher so FLint's own write is not reported as a save.
+
+FL Studio still has the old project open, so `ProjectStatus.reload_required` stays set until the plugin reports `project_opened` or a save contains the new version. If the next save is the replaced project instead, the daemon sends `pull_overwritten`. Pull and restore only ever replace the bound `.flp`, always after a backup.
 
 `ProjectStatus`:
 ```json
@@ -304,8 +319,13 @@ The usual client loop: connect the WebSocket first, then `GET` the state, then r
   "latest_snapshot_id": "01J...",
   "behind_latest": false,              // true: someone pushed after the base; a push starts a branch
   "unpushed_changes": ["BPM: 124 → 128"],   // [] = nothing to push; null = see "error"
-  "error": null }
+  "error": null,
+  "reload_required": { "snapshot_id": "01J...", "backup_id": "1764500000000", "reason": "pull", "since_ms": 0 },  // or null
+  "flint_saved": true,                 // FLint is saved in the .flp; null = unknown
+  "latest_author": "Bob" }             // who pushed latest_snapshot_id
 ```
+
+**Collaborator names.** Each daemon publishes its environment under `peers/<node_id>/env` with `author_id` (the document author that writes it) and `node_sig` (that author id signed with the node's key). A record counts only when it sits under its own node's key, the signature verifies and the entry's author is the signed one, so nobody can take another collaborator's name. Unsigned records from daemons before 0.3.0-beta.3 are still shown, with the node's short id after the name. Snapshot `author_node_id` claims are not verified yet.
 
 **Daemon files.** In the data folder: `daemon.json` (discovery), `daemon.lock` (held by the running daemon; `serve`, `seeder` and `session` commands refuse to start while another process holds it), `bindings.json`, `settings.json`, `profile.json`, and the P2P stores.
 

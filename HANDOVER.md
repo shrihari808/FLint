@@ -1,6 +1,6 @@
 # FLint - Context Handover
 
-*Written 2026-12-01; updated 2026-12-03: **`v0.3.0-beta.1` is published** (https://github.com/shrihari808/FLint/releases/tag/v0.3.0-beta.1) and was tested on Windows and macOS (results: [`testing/v0.3.0-beta.1/TESTING_LOG.md`](testing/v0.3.0-beta.1/TESTING_LOG.md)). **`0.3.0-beta.2`** (fixes for that backlog plus review fixes) is on branch `beta.2`, not yet released. Read this first, then [`FLint_Dev_Checklist.md`](FLint_Dev_Checklist.md) (what's done / left) and [`ARCHITECTURE.md`](ARCHITECTURE.md) (design, API contract in §5.4).*
+*Written 2026-12-01; updated 2026-12-04: **`v0.3.0-beta.1`** (https://github.com/shrihari808/FLint/releases/tag/v0.3.0-beta.1) was tested on Windows and macOS (results: [`testing/v0.3.0-beta.1/TESTING_LOG.md`](testing/v0.3.0-beta.1/TESTING_LOG.md)); its backlog #1 to #7 shipped in **`v0.3.0-beta.2`** (published 2026-12-03, https://github.com/shrihari808/FLint/releases/tag/v0.3.0-beta.2). **`0.3.0-beta.3`** (Git-style working copy and Pull, backlog #8, plus the items deferred from beta.2) is on branch `beta.3`, not yet released. Read this first, then [`FLint_Dev_Checklist.md`](FLint_Dev_Checklist.md) (what's done / left) and [`ARCHITECTURE.md`](ARCHITECTURE.md) (design, API contract in §5.4).*
 
 ## 1. What FLint is
 
@@ -18,16 +18,16 @@ Platforms: **Windows and macOS (Apple Silicon + Intel) are both V1.0 targets**, 
 | M1 parser / diff / plugin scanner | Done; real-project verification (checklist 1.4) not done |
 | M2 P2P engine | Done; physical two-machine test (2.5) not done |
 | M3 daemon server | Done in code, all tests pass on Windows + macOS CI |
-| M4 plugin MVP | Done in code; beta.1 ran in FL Studio on Windows and macOS (setup, create/join, push/pull worked; bugs fixed in beta.2). Compatibility tab and multi-instance not yet checked (4.5) |
+| M4 plugin MVP | Done in code; beta.1 ran in FL Studio on Windows and macOS (setup, create/join, push/pull worked; bugs fixed in beta.2). beta.3 replaces folder-per-pull with a working copy (Pull updates the bound project in place). Compatibility tab and multi-instance not yet checked (4.5) |
 | M5 audio previews | Done in code, builds in CI; **not yet tested in FL Studio** (5.3) |
 | M6/M7 comments, stem crate | V1.1, not started |
-| M8/M9 real-world testing, installers, releases | `v0.3.0-beta.1` published and installed by two testers (Windows + macOS). Its Windows installer put the VST3 where FL Studio never looks, and the macOS zip shipped a stale `flintd`; both fixed in beta.2 along with the rest of the backlog. The Git-style Pull redesign (backlog #8) is planned for beta.3 |
+| M8/M9 real-world testing, installers, releases | `v0.3.0-beta.1` published and installed by two testers (Windows + macOS). Its Windows installer put the VST3 where FL Studio never looks, and the macOS zip shipped a stale `flintd`; both fixed in `v0.3.0-beta.2` (published) along with the rest of the backlog. The Git-style Pull redesign (backlog #8) is done on `beta.3` |
 
 **Releases:** develop on the work laptop, verify with CI, then: push a `release/v<version>` branch for a **dry run** of `release.yml` (builds every download as workflow artifacts, publishes nothing) → fast-forward `main` → push tag `v<version>` (publishes a public GitHub pre-release; ask the owner first). The owner installs the published beta at home and tests with a friend on macOS. To bump the version: `VERSION`, `daemon/Cargo.toml` **and** `daemon/Cargo.lock` (`cargo update -w`, or edit the five `flint-*` entries; CI builds with `--locked` and fails otherwise). The `release-prep` and `release/v0.3.0-beta.1` branches are leftovers from the first release and can be deleted.
 
 CI (`.github/workflows/ci.yml`, runs on every branch push; a new push to the same branch cancels the running one): lint (`scripts/check_text.py`, rustfmt, clippy, version match), daemon tests on `ubuntu-latest`, `windows-latest`, `macos-latest`, `macos-15-intel`; plugin build on Windows and macOS with `auval` on the AU.
 
-**Most important next step:** release `v0.3.0-beta.2` (after the owner approves) and have both testers go through [`testing/v0.3.0-beta.2/TESTING_LOG.md`](testing/v0.3.0-beta.2/TESTING_LOG.md): the retests for backlog #1 to #7, then the steps beta.1 never reached (Compatibility, previews and A/B, Mac to Windows sync, branching, resilience, uninstall).
+**Most important next step:** release `v0.3.0-beta.3` (after the owner approves) and have both testers go through [`testing/v0.3.0-beta.3/TESTING_LOG.md`](testing/v0.3.0-beta.3/TESTING_LOG.md): the working-copy Pull (reload in the same FL window, the unpushed-changes dialog, undone pulls, backups, Join without auto-download, Save As copies), then whatever of [`testing/v0.3.0-beta.2/TESTING_LOG.md`](testing/v0.3.0-beta.2/TESTING_LOG.md) is still open.
 
 ## 3. Repository map
 
@@ -69,6 +69,9 @@ sidecar/          legacy Node V1 prototype (ISC), to be archived
 - **Rust + Iroh instead of Node + Hypercore (V1):** Hypercore is single-writer, V1 base64-zipped whole projects, the plugin spawned a CLI per action. Iroh gives multi-writer docs, deduplicated blobs and NAT traversal in one native binary.
 - **Files download on pull, not eagerly:** the shared doc holds only small records; files are tagged per session and garbage-collected; `prune` / auto-prune frees space.
 - **Push parent = the folder's `.flint/<session>.json` record**, not "newest": otherwise parallel work looks like reverts. `preview_push` shares exactly this logic, so the live "unpushed changes" always match a real push.
+- **The bound project folder is the working copy (beta.3).** Pull replaces the bound `.flp` in place after a backup in `.flint/backups/` (newest 20 kept), never touches any other user file, and reuses samples with the same hash. FL Studio on Windows opens a `.flp` in its current window, so the plugin's "Reload now" just opens the file. Nothing downloads without a click: Join and new versions only show a "Pull latest" prompt. "Open a copy" keeps the old folder-per-pull and is styled as a link so it doesn't compete with Pull.
+- **FLint's state is plain text in the `.flp`** (`<FLintState bindingId=.. role=../>` inside event 213), so the daemon reads binding ids from saved files: it auto-binds them after a pull (the project reconnects when reopened), records them per snapshot (`flint_instances`, "saved without FLint" warnings) and spots Save As copies.
+- **Peer env records are signed** by the node key over the doc author id, so display names can't be spoofed; old unsigned records show with a node-id suffix.
 - **The session ID never goes in the `.flp`** (it is a read key). The plugin stores a random binding ID; the daemon maps it to session + `.flp` per machine (`/bindings`). 404 on another machine = "join this session?".
 - **Localhost API security:** 127.0.0.1 only, token from `daemon.json`, reject `Origin` header and foreign `Host` (stops web pages / DNS rebinding).
 - **`api_version` = 1**, changes only when something existing changes meaning or is removed. Everything since has been additive.
@@ -106,12 +109,13 @@ Run the daemon: `flint-daemon --data-dir <tmp> serve --local-only --port 0` (dat
 - **Presence:** a peer's `NeighborUp` fires before its `peers/<id>/env` record (display name) syncs, so the daemon also emits `peer_presence` when that record arrives (beta.2; covered by `joining_peer_and_rename_reach_the_other_daemon_live`). Heartbeat timeouts and "Syncing" are still not asserted in tests.
 - **Jobs:** a job can finish before the HTTP reply with its id reaches the plugin, so the plugin re-checks the job with `GET /jobs/{id}` after it gets the id, on reconnect and on `events_dropped`. The daemon returns the running job's id for a second Pull or Push on the same session.
 - **macOS start-at-login** writes a LaunchAgent that only takes effect at the next login; untested on a real Mac.
+- **Working copy:** after a pull, FL Studio still has the old project open. If the user saves it, the old version goes back over the pulled file; the daemon notices (the save matches the backup) and sends `pull_overwritten`, and the plugin offers Restore / Keep mine. The plugin sends `project_opened` from `setStateInformation` to clear "reload required". On Windows the watcher reports `\\?\` canonical paths; the server turns them back into user-facing paths before sending them.
+- **Save As into another folder** can't be detected (only the bound folder is watched). Snapshot `author_node_id` claims are still unverified (only peer names are signed).
 
 ## 7. Next steps (in order)
 
-0. ~~Ship the beta~~ - done: `v0.3.0-beta.1` published 2026-12-01 and tested; its backlog #1 to #7 is fixed on `beta.2`. Next: CI green, `release/v0.3.0-beta.2` dry run, then tag `v0.3.0-beta.2` (ask the owner first).
-1. **Retest with beta.2** using `testing/v0.3.0-beta.2/TESTING_LOG.md`: installers (UAC prompt, FL Studio finds the plugin, beta.1 leftovers removed, start at login, uninstall keeps data), then checklist 4.5 and 5.3.
-1b. **beta.3:** the Git-style Pull redesign (backlog #8), plus items deferred from the beta.2 review: duplicated / Saved As projects share one `bindingId` (Push can upload the wrong `.flp`), the watcher never retries a missing bound folder, one shared HTTP thread in the plugin (a slow request blocks the others), display-name spoofing between peers.
+0. ~~Ship the betas~~ - `v0.3.0-beta.1` (2026-12-01) and `v0.3.0-beta.2` (2026-12-03) are published. **beta.3** (working copy and Pull, plus the deferred items: Save As copies, watcher retry, a second HTTP lane in the plugin, signed peer names) is on `beta.3`. Next: CI green, `release/v0.3.0-beta.3` dry run, then tag `v0.3.0-beta.3` (ask the owner first).
+1. **Test beta.3** using `testing/v0.3.0-beta.3/TESTING_LOG.md`, then the still-open beta.2 retests (installers, checklist 4.5 and 5.3).
 2. **Real-project checks** (1.4): a fixture corpus of 5–10 real projects (two saved on a Mac), the "save twice, diff" noise check, fuzzing the parser.
 3. **Two-machine test** (2.5) on different networks, including presence and a Windows ↔ Mac session.
 4. Open daemon items: fill `fl_version` (1.3), how FL for Mac names AU plugins in a `.flp` (1.3), multi-parent "manual merge" push (4.4), seeder as a background service on Windows/macOS (2.3).

@@ -20,9 +20,9 @@ Then in FL Studio: **Options → Manage plugins → Find plugins**, and add **FL
 1. In FLint, set your display name, choose your project's `.flp`, and click **Create Session**. The invite ticket is copied to your clipboard - send it to your collaborator (it grants write access, so only to them).
 2. Your collaborator clicks **Join Session** and pastes the ticket.
 3. Work as usual. Each time you save (Ctrl/Cmd+S), FLint shows the musical changes since your last push. Add a note and click **Push**. Optionally record a bar-synced preview first.
-4. Your collaborator sees the new version appear, can play its preview, and **Pull**s it into a fresh folder (their own work is never overwritten). Samples come along and the pulled project points at them, so it opens without a "missing samples" dialog.
+4. Your collaborator sees a "New version" prompt, can play its preview, and clicks **Pull**. Pull updates the project they bound in place, like `git pull`: their current file is backed up first (the last 20 backups can be restored from **Backups...**), and if they have changes that are not pushed yet FLint asks first (**Push mine first**, **Pull anyway** or **Cancel**). Then **Reload now** opens the updated project in FL Studio. Samples come along (or are reused when they are already on disk) and the project points at them, so it opens without a "missing samples" dialog. Nothing is downloaded into a project without a click.
 
-If you both push from the same version, FLint keeps both as parallel branches; pick which one continues with **Continue from here**.
+If you both push from the same version, FLint keeps both as parallel branches; Pull the one you want to continue from. To look at a version without touching your project, use **Open a copy**: it downloads into a separate folder.
 
 **Offline collaborators:** versions sync whenever both of you are online. To sync while the other person is offline, run an always-on **seeder** (any Linux/Windows/Mac machine, e.g. a $4 VPS or a Raspberry Pi) - see `README-seeder.md` in the Linux download.
 
