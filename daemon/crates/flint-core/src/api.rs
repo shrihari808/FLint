@@ -517,6 +517,33 @@ pub struct BindingRequest {
     pub session_id: String,
     /// Absolute path of the project's `.flp`.
     pub flp_path: PathBuf,
+    /// Sent by the plugin when FL Studio has just loaded the project: a pending reload (the
+    /// file was replaced by a pull or restore) is then done.
+    #[serde(default)]
+    pub project_opened: bool,
+}
+
+/// `POST /bindings/{binding_id}/restore`: put a backup back as the project file. The current
+/// file is backed up first, so a restore can itself be undone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreRequest {
+    pub backup_id: String,
+}
+
+/// `POST /bindings/{binding_id}/reload-state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReloadStateRequest {
+    pub action: ReloadStateAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReloadStateAction {
+    /// FL Studio saved the old project over a pulled version and the user keeps it: the
+    /// folder goes back to the base it had before the pull.
+    KeepLocal,
+    /// Forget the pending reload without changing anything else.
+    Dismiss,
 }
 
 /// `GET /bindings/{binding_id}` and the response to `PUT`: the binding plus what a push from
@@ -537,6 +564,16 @@ pub struct ProjectStatus {
     pub unpushed_changes: Option<Vec<String>>,
     /// Why `unpushed_changes` is missing (e.g. the `.flp` could not be parsed).
     pub error: Option<String>,
+    /// FLint replaced the file (pull or restore) and FL Studio has not reopened it yet.
+    #[serde(default)]
+    pub reload_required: Option<PendingReload>,
+    /// Whether FLint is saved in the `.flp` (pushing a project without it gives
+    /// collaborators a file that does not reconnect). `None` when it could not be read.
+    #[serde(default)]
+    pub flint_saved: Option<bool>,
+    /// Display name of whoever pushed `latest_snapshot_id`.
+    #[serde(default)]
+    pub latest_author: Option<String>,
 }
 
 // -----------------------------------------------------------------------------

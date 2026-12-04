@@ -32,14 +32,14 @@ use flint_core::api::{
     CreateSessionRequest, DaemonInfo, DaemonSettings, ErrorCode, HealthResponse, JobAccepted,
     JobInfo, JobKind, JobOutput, JobStatus, JoinResult, JoinSessionRequest, JoinSessionResponse,
     PeerState, ProfileResponse, ProfileUpdate, ProjectStatus, PruneRequest, PullRequest,
-    PushRequest, SessionCreated, SessionState, SessionSummary, SettingsUpdate, ShareRequest,
-    ShareResponse, SyncRequest, API_VERSION, DAEMON_INFO_FILE, DEFAULT_PORT,
-    FEATURE_WORKING_COPY_PULL, TOKEN_HEADER,
+    PushRequest, ReloadStateAction, ReloadStateRequest, RestoreRequest, SessionCreated,
+    SessionState, SessionSummary, SettingsUpdate, ShareRequest, ShareResponse, SyncRequest,
+    API_VERSION, DAEMON_INFO_FILE, DEFAULT_PORT, FEATURE_WORKING_COPY_PULL, TOKEN_HEADER,
 };
 use flint_core::{short, Comment, CrateItem, DaemonEvent};
 use flint_sync::{
-    NetworkMode, NodeOptions, PrefetchScope, PullOptions, PullResult, PushOptions, SessionEvent,
-    ShareOptions, SyncError, SyncNode, TransferProgress, WorkingCopyTarget,
+    NetworkMode, NodeOptions, PrefetchScope, PullOptions, PullResult, PushOptions, ReloadCheck,
+    SessionEvent, ShareOptions, SyncError, SyncNode, TransferProgress, WorkingCopyTarget,
 };
 use futures_lite::StreamExt;
 use serde::de::DeserializeOwned;
@@ -862,6 +862,12 @@ fn router(state: Arc<AppState>) -> Router {
             "/bindings/{binding_id}",
             put(put_binding).get(get_binding).delete(delete_binding),
         )
+        .route("/bindings/{binding_id}/backups", get(list_binding_backups))
+        .route("/bindings/{binding_id}/restore", post(restore_binding))
+        .route(
+            "/bindings/{binding_id}/reload-state",
+            post(set_reload_state),
+        )
         .route("/settings", get(get_settings).put(put_settings))
         .route("/jobs", get(list_jobs))
         .route("/jobs/{id}", get(get_job))
@@ -1285,12 +1291,7 @@ async fn after_working_copy_pull(
             tracing::warn!("could not save binding {id}: {err}");
         }
     }
-    for b in state.bindings.list() {
-        if b.flp_path == result.flp_path {
-            start_watching(state, &b); // also records the new file's size and time
-        }
-    }
-    report_project_status_for_file(state, &result.flp_path).await;
+    after_project_file_replaced(state, &result.flp_path).await;
 }
 
 /// `Documents/FLint/<session name>` (or the data dir when there is no Documents folder).
@@ -1545,7 +1546,87 @@ async fn put_binding(
         .upsert(binding.clone())
         .map_err(|e| ApiErr::from(anyhow::Error::new(e).context("failed to save bindings.json")))?;
     start_watching(&state, &binding);
+    if req.project_opened {
+        // FL Studio loaded the file from disk: whatever FLint wrote into it is now open.
+        if let Some(dir) = binding.flp_path.parent() {
+            if let Err(err) = flint_sync::set_pending_reload(dir, &binding.session_id, None) {
+                tracing::warn!("could not update {}: {err}", dir.display());
+            }
+        }
+    }
     Ok(Json(project_status(&state, binding).await))
+}
+
+fn binding_or_404(state: &AppState, binding_id: &str) -> Result<Binding, ApiErr> {
+    state
+        .bindings
+        .get(binding_id)
+        .ok_or_else(|| ApiErr::not_found(format!("binding {binding_id} is not on this computer")))
+}
+
+async fn list_binding_backups(
+    State(state): State<Arc<AppState>>,
+    Path(binding_id): Path<String>,
+) -> ApiResult<Vec<flint_core::api::BackupInfo>> {
+    let binding = binding_or_404(&state, &binding_id)?;
+    let (Some(dir), Some(name)) = (binding.flp_path.parent(), binding.flp_path.file_name()) else {
+        return Ok(Json(Vec::new()));
+    };
+    Ok(Json(flint_sync::list_backups(dir, &name.to_string_lossy())))
+}
+
+async fn restore_binding(
+    State(state): State<Arc<AppState>>,
+    Path(binding_id): Path<String>,
+    ApiJson(req): ApiJson<RestoreRequest>,
+) -> ApiResult<ProjectStatus> {
+    let binding = binding_or_404(&state, &binding_id)?;
+    let replacing_now = state.jobs.lock().unwrap().by_id.values().any(|j| {
+        matches!(j.kind, JobKind::Pull | JobKind::Push)
+            && j.session_id == binding.session_id
+            && j.status == JobStatus::Running
+    });
+    if replacing_now {
+        return Err(ApiErr::new(
+            StatusCode::CONFLICT,
+            ErrorCode::JobBusy,
+            "a pull or push is running for this session; try again when it has finished",
+        ));
+    }
+    flint_sync::restore_backup(&binding.flp_path, &binding.session_id, &req.backup_id)?;
+    after_project_file_replaced(&state, &binding.flp_path).await;
+    Ok(Json(project_status(&state, binding).await))
+}
+
+async fn set_reload_state(
+    State(state): State<Arc<AppState>>,
+    Path(binding_id): Path<String>,
+    ApiJson(req): ApiJson<ReloadStateRequest>,
+) -> ApiResult<ProjectStatus> {
+    let binding = binding_or_404(&state, &binding_id)?;
+    match req.action {
+        ReloadStateAction::KeepLocal => {
+            flint_sync::keep_local_after_reload(&binding.flp_path, &binding.session_id)?
+        }
+        ReloadStateAction::Dismiss => {
+            if let Some(dir) = binding.flp_path.parent() {
+                flint_sync::set_pending_reload(dir, &binding.session_id, None)?;
+            }
+        }
+    }
+    report_project_status_for_file(&state, &binding.flp_path).await;
+    Ok(Json(project_status(&state, binding).await))
+}
+
+/// FLint just wrote `flp_path`: re-record its size and time for every binding of the file (so
+/// the watcher does not report FLint's own write as a save) and send everyone the new status.
+async fn after_project_file_replaced(state: &AppState, flp_path: &FsPath) {
+    for b in state.bindings.list() {
+        if b.flp_path == flp_path {
+            start_watching(state, &b);
+        }
+    }
+    report_project_status_for_file(state, flp_path).await;
 }
 
 async fn get_binding(
@@ -1614,7 +1695,14 @@ async fn project_status(state: &AppState, binding: Binding) -> ProjectStatus {
         behind_latest: false,
         unpushed_changes: None,
         error: None,
+        reload_required: None,
+        flint_saved: None,
+        latest_author: None,
     };
+    if let Some(dir) = status.binding.flp_path.parent() {
+        status.reload_required = flint_sync::read_workspace_record(dir, &status.binding.session_id)
+            .and_then(|r| r.pending_reload);
+    }
     if !status.flp_exists {
         status.error = Some("the .flp is no longer at this path".to_string());
         return status;
@@ -1629,6 +1717,8 @@ async fn project_status(state: &AppState, binding: Binding) -> ProjectStatus {
             status.latest_snapshot_id = preview.latest_snapshot_id;
             status.behind_latest = preview.behind_latest;
             status.unpushed_changes = Some(preview.diff_summary);
+            status.flint_saved = preview.flint_saved;
+            status.latest_author = preview.latest_author;
         }
         Err(err) => status.error = Some(err.to_string()),
     }
@@ -1728,13 +1818,42 @@ async fn on_flp_saved(state: &AppState, binding_id: &str) {
         .lock()
         .unwrap()
         .insert(binding_id.to_string(), stamp);
+    let check = state
+        .node
+        .check_pending_reload(&binding.session_id, &binding.flp_path)
+        .await;
     let status = project_status(state, binding).await;
     // A pull or restore may have replaced the file while this ran; then its own (newer)
     // report stands, and this one would show changes against the old base.
     let still_current = file_stamp(&status.binding.flp_path) == stamp
         && state.last_saved.lock().unwrap().get(binding_id) == Some(&stamp);
-    if still_current {
-        emit_project_status(state, status);
+    if !still_current {
+        return;
+    }
+    let overwritten = match check {
+        Ok(ReloadCheck::Overwritten {
+            pending,
+            restored_backup_id,
+        }) => Some((pending, restored_backup_id)),
+        Ok(_) => None,
+        Err(err) => {
+            tracing::info!("{}: {err}", status.binding.flp_path.display());
+            None
+        }
+    };
+    let (session_id, flp_path) = (
+        status.binding.session_id.clone(),
+        status.binding.flp_path.to_string_lossy().to_string(),
+    );
+    emit_project_status(state, status);
+    if let Some((pending, restore_backup_id)) = overwritten {
+        state.emit(DaemonEvent::PullOverwritten {
+            session_id,
+            binding_id: binding_id.to_string(),
+            snapshot_id: pending.snapshot_id,
+            restore_backup_id,
+            flp_path,
+        });
     }
 }
 

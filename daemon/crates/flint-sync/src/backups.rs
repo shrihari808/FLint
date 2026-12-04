@@ -93,7 +93,6 @@ pub fn list_backups(project_dir: &Path, flp_name: &str) -> Vec<BackupInfo> {
 }
 
 /// One backup of `flp_name` and the path of its copy of the file.
-#[allow(dead_code)] // used by restore, added next
 pub(crate) fn find_backup(
     project_dir: &Path,
     flp_name: &str,

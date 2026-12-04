@@ -346,6 +346,19 @@ pub enum DaemonEvent {
         #[serde(default)]
         binding_id: String,
     },
+    /// FL Studio saved the old project over a version FLint had just written (a pull or a
+    /// restore), because the project was not reopened first. The plugin offers to put the
+    /// version back (pull it again) or keep what was saved.
+    PullOverwritten {
+        session_id: String,
+        binding_id: String,
+        /// Version FLint had written (after a pull: pull it again to put it back).
+        snapshot_id: Option<String>,
+        /// After a restore: the backup to restore again to put it back.
+        #[serde(default)]
+        restore_backup_id: Option<String>,
+        flp_path: String,
+    },
     /// A job started or finished. Carries the full job, including its output or error.
     JobUpdated {
         // Boxed: a job carries its full output, much larger than the other events.

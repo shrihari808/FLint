@@ -1167,3 +1167,218 @@ async fn working_copy_pull_replaces_the_project_in_place() {
     server.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Poll `GET /bindings/{id}` until `pred` holds.
+async fn wait_status(
+    client: &Client,
+    id: &str,
+    secs: u64,
+    what: &str,
+    pred: impl Fn(&Value) -> bool,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        let (_, status) = client.get(&format!("/bindings/{id}")).await;
+        if pred(&status) {
+            return status;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "binding status never showed {what}: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reload_state_undone_pulls_and_restore() {
+    let base = temp_base("reload_state");
+    let project = base.join("Song");
+    std::fs::create_dir_all(project.join("Samples")).unwrap();
+    std::fs::write(project.join("Samples").join("Kick.wav"), b"RIFF_KICK").unwrap();
+    let flp = project.join("song.flp");
+    let kick = r"Samples\Kick.wav";
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut config = ServerConfig::new(base.join("daemon"));
+    config.port = Some(0);
+    config.network = NetworkMode::LocalOnly;
+    config.write_info_file = false;
+    config.scan_plugins = false;
+    config.watch_debounce = Duration::from_millis(200);
+    let server = server::start(config).await.expect("start server");
+    let client = Client::new(&server);
+    let mut events = client.events().await;
+
+    let (_, created) = client.post("/sessions", json!({"name": "Song"})).await;
+    let sid = created["session_id"].as_str().unwrap().to_string();
+    let mine = "c0ffee00c0ffee00c0ffee00c0ffee00";
+    let bind = |opened: bool| json!({"session_id": sid, "flp_path": flp, "project_opened": opened});
+
+    std::fs::write(&flp, build_test_flp(124_000, &[kick])).unwrap();
+    let (status, bound) = client
+        .send(
+            reqwest::Method::PUT,
+            &format!("/bindings/{mine}"),
+            bind(false),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(bound["flint_saved"], false, "{bound}");
+    assert_eq!(bound["reload_required"], Value::Null);
+    let v1 = push_and_wait(&client, &sid, &flp, "v1").await;
+    std::fs::write(
+        &flp,
+        with_flint_state(build_test_flp(128_000, &[kick]), mine),
+    )
+    .unwrap();
+    let v2 = push_and_wait(&client, &sid, &flp, "v2").await;
+    let now = wait_status(&client, mine, 10, "v2 as base", |s| {
+        s["base_snapshot_id"] == v2.as_str()
+    })
+    .await;
+    assert_eq!(now["flint_saved"], true, "{now}");
+    assert!(now["latest_author"].is_string(), "{now}");
+
+    // Unpushed work, then pull v1 into the project.
+    let mine_unpushed = build_test_flp(130_000, &[kick]);
+    std::fs::write(&flp, &mine_unpushed).unwrap();
+    wait_event(&mut events, 15, "the unpushed save", |e| {
+        e["type"] == "flp_modified_on_disk" && e["diff_summary"].to_string().contains("130")
+    })
+    .await;
+    pull_working_copy(
+        &client,
+        &sid,
+        json!({"snapshot_id": v1, "binding_id": mine}),
+    )
+    .await;
+    let (_, after) = client.get(&format!("/bindings/{mine}")).await;
+    assert_eq!(
+        after["reload_required"]["snapshot_id"],
+        v1.as_str(),
+        "{after}"
+    );
+    assert_eq!(after["reload_required"]["reason"], "pull");
+
+    // FL Studio was not reopened and saves its old project over the pulled one.
+    std::fs::write(&flp, &mine_unpushed).unwrap();
+    let undone = wait_event(&mut events, 15, "pull_overwritten", |e| {
+        e["type"] == "pull_overwritten"
+    })
+    .await;
+    assert_eq!(undone["binding_id"], mine);
+    assert_eq!(undone["snapshot_id"], v1.as_str());
+    assert_eq!(undone["restore_backup_id"], Value::Null);
+    let (_, still) = client.get(&format!("/bindings/{mine}")).await;
+    assert!(
+        still["reload_required"].is_object(),
+        "still waiting: {still}"
+    );
+
+    // "Keep mine": back to the base the project had before the pull.
+    let (status, kept) = client
+        .post(
+            &format!("/bindings/{mine}/reload-state"),
+            json!({"action": "keep_local"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{kept}");
+    assert_eq!(kept["reload_required"], Value::Null);
+    assert_eq!(kept["base_snapshot_id"], v2.as_str());
+    assert!(
+        kept["unpushed_changes"].to_string().contains("128 → 130"),
+        "{kept}"
+    );
+
+    // Pull v1 again; this time FL Studio reopens it and the next save has v1's music.
+    pull_working_copy(
+        &client,
+        &sid,
+        json!({"snapshot_id": v1, "binding_id": mine}),
+    )
+    .await;
+    std::fs::write(&flp, build_test_flp(124_000, &[kick])).unwrap();
+    wait_status(&client, mine, 15, "the reload cleared by a save", |s| {
+        s["reload_required"].is_null()
+    })
+    .await;
+
+    // Pull v2; FLint inside the reopened project reports the load.
+    pull_working_copy(&client, &sid, json!({"binding_id": mine})).await;
+    let (_, pending) = client.get(&format!("/bindings/{mine}")).await;
+    assert!(pending["reload_required"].is_object());
+    let (status, opened) = client
+        .send(
+            reqwest::Method::PUT,
+            &format!("/bindings/{mine}"),
+            bind(true),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(opened["reload_required"], Value::Null, "{opened}");
+
+    // Backups, newest first; restore the oldest one (the unpushed 130 BPM file).
+    let (status, backups) = client.get(&format!("/bindings/{mine}/backups")).await;
+    assert_eq!(status, 200, "{backups}");
+    let list = backups.as_array().unwrap().clone();
+    assert_eq!(list.len(), 3, "{backups}");
+    let ids: Vec<u64> = list
+        .iter()
+        .map(|b| b["backup_id"].as_str().unwrap().parse().unwrap())
+        .collect();
+    assert!(ids.windows(2).all(|w| w[0] > w[1]), "newest first: {ids:?}");
+    let oldest = list.last().unwrap();
+    assert_eq!(oldest["reason"], "pull");
+    assert_eq!(oldest["base_snapshot_id"], v2.as_str());
+    let oldest_id = oldest["backup_id"].as_str().unwrap().to_string();
+    let (status, restored) = client
+        .post(
+            &format!("/bindings/{mine}/restore"),
+            json!({"backup_id": oldest_id}),
+        )
+        .await;
+    assert_eq!(status, 200, "{restored}");
+    assert_eq!(std::fs::read(&flp).unwrap(), mine_unpushed);
+    assert_eq!(restored["base_snapshot_id"], v2.as_str());
+    assert_eq!(restored["reload_required"]["reason"], "restore");
+    let (_, backups) = client.get(&format!("/bindings/{mine}/backups")).await;
+    assert_eq!(
+        backups.as_array().unwrap().len(),
+        4,
+        "the replaced file was backed up first"
+    );
+
+    // Saving the pre-restore project back is caught too, and names the backup to restore again.
+    std::fs::write(
+        &flp,
+        with_flint_state(build_test_flp(128_000, &[kick]), mine),
+    )
+    .unwrap();
+    let undone = wait_event(&mut events, 15, "pull_overwritten after restore", |e| {
+        e["type"] == "pull_overwritten"
+    })
+    .await;
+    assert_eq!(undone["restore_backup_id"], oldest_id.as_str());
+
+    // Bad backup ids.
+    let (status, _) = client
+        .post(
+            &format!("/bindings/{mine}/restore"),
+            json!({"backup_id": "123"}),
+        )
+        .await;
+    assert_eq!(status, 404);
+    let (status, _) = client
+        .post(
+            &format!("/bindings/{mine}/restore"),
+            json!({"backup_id": "../x"}),
+        )
+        .await;
+    assert_eq!(status, 400);
+    let (status, _) = client.get("/bindings/0000000000000000/backups").await;
+    assert_eq!(status, 404);
+
+    server.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&base);
+}

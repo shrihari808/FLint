@@ -36,7 +36,7 @@ const PREFIX_LEGACY_BLOBS: &[u8] = b"blobs/";
 pub const WORKSPACE_DIR: &str = ".flint";
 
 // Result types are part of the daemon's API contract, so they live in `flint-core`.
-use flint_core::api::{BackupReason, PendingReload};
+use flint_core::api::{BackupInfo, BackupReason, PendingReload};
 pub use flint_core::api::{
     ParentSource, PrefetchReport, PruneReport, PullResult, PushResult, RotateResult,
     SessionCreated, SessionMeta, WorkspaceRecord,
@@ -110,6 +110,27 @@ pub struct PushPreview {
     pub behind_latest: bool,
     /// Musical changes against the parent. Empty: nothing to push.
     pub diff_summary: Vec<String>,
+    /// Whether FLint is saved in the project file.
+    pub flint_saved: Option<bool>,
+    /// Display name of whoever pushed the newest snapshot.
+    pub latest_author: Option<String>,
+}
+
+/// Result of [`SyncNode::check_pending_reload`] after a save of a working copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReloadCheck {
+    /// No pull or restore is waiting for FL Studio to reopen the project.
+    NothingPending,
+    /// Still waiting: the save is neither the new version nor the replaced one.
+    StillPending,
+    /// The save contains the new version: the project was reopened. The pending state is cleared.
+    Reloaded,
+    /// The save is the project that was replaced: FL Studio wrote the old version back.
+    /// `restored_backup_id` names the backup to restore again when a restore was overwritten.
+    Overwritten {
+        pending: PendingReload,
+        restored_backup_id: Option<String>,
+    },
 }
 
 /// Progress of one file download, published on [`SyncNode::subscribe_transfers`].
@@ -434,7 +455,68 @@ impl SyncNode {
             parent_source,
             latest_snapshot_id,
             diff_summary,
+            flint_saved: manifest.flint_saved(),
+            latest_author: existing.last().map(|s| s.author.clone()),
         })
+    }
+
+    /// After a save of a working copy with a pending reload: did FL Studio reopen the new
+    /// version (then the pending state is cleared), or save the old project over it?
+    pub async fn check_pending_reload(
+        &self,
+        session_id: &str,
+        flp_path: &Path,
+    ) -> Result<ReloadCheck, SyncError> {
+        let (project_dir, flp_name) = split_project_path(flp_path)?;
+        let Some(pending) =
+            read_workspace_record(&project_dir, session_id).and_then(|r| r.pending_reload)
+        else {
+            return Ok(ReloadCheck::NothingPending);
+        };
+        let saved = flint_flp::parse_flp_path(flp_path)?;
+        let replaced = pending
+            .backup_id
+            .as_deref()
+            .and_then(|id| backups::find_backup(&project_dir, &flp_name, id).ok());
+        // The backup that was restored is named by the safety backup of the replaced file.
+        let restored_backup_id = match pending.reason {
+            BackupReason::Restore => replaced
+                .as_ref()
+                .and_then(|(info, _)| info.replaced_by.clone()),
+            BackupReason::Pull => None,
+        };
+        let new_version = match pending.reason {
+            BackupReason::Pull => match pending.snapshot_id.as_deref() {
+                Some(id) => self
+                    .list_snapshots(session_id)
+                    .await?
+                    .into_iter()
+                    .find(|s| s.id == id)
+                    .map(|s| s.manifest),
+                None => None,
+            },
+            BackupReason::Restore => restored_backup_id
+                .as_deref()
+                .and_then(|id| backups::find_backup(&project_dir, &flp_name, id).ok())
+                .and_then(|(_, path)| flint_flp::parse_flp_path(path).ok()),
+        };
+        let Some(new_version) = new_version else {
+            return Ok(ReloadCheck::StillPending);
+        };
+        if same_music(&new_version, &saved) {
+            set_pending_reload(&project_dir, session_id, None)?;
+            return Ok(ReloadCheck::Reloaded);
+        }
+        if let Some((_, replaced_path)) = replaced {
+            let old = flint_flp::parse_flp_path(replaced_path)?;
+            if same_music(&old, &saved) && !same_music(&old, &new_version) {
+                return Ok(ReloadCheck::Overwritten {
+                    pending,
+                    restored_backup_id,
+                });
+            }
+        }
+        Ok(ReloadCheck::StillPending)
     }
 
     /// True while this node has a connection in active use to `node_id` (directly or via a
@@ -1726,6 +1808,92 @@ fn write_workspace_record(
     Ok(())
 }
 
+/// Set or clear the pending reload of a working copy, keeping its base.
+pub fn set_pending_reload(
+    project_dir: &Path,
+    session_id: &str,
+    pending: Option<PendingReload>,
+) -> Result<(), SyncError> {
+    let Some(rec) = read_workspace_record(project_dir, session_id) else {
+        return Ok(());
+    };
+    if rec.pending_reload == pending {
+        return Ok(());
+    }
+    write_workspace_record(project_dir, session_id, &rec.base_snapshot_id, pending)
+}
+
+/// Put backup `backup_id` back as the project file `flp_path`. The current file is backed up
+/// first (so the restore can be undone), the folder's base becomes the backup's base, and a
+/// reload is pending. Returns the backup that was restored.
+pub fn restore_backup(
+    flp_path: &Path,
+    session_id: &str,
+    backup_id: &str,
+) -> Result<BackupInfo, SyncError> {
+    let (project_dir, flp_name) = split_project_path(flp_path)?;
+    let (restored, path) = backups::find_backup(&project_dir, &flp_name, backup_id)?;
+    let bytes = std::fs::read(&path)?;
+    let safety = if flp_path.is_file() {
+        let base = read_workspace_record(&project_dir, session_id)
+            .map(|r| r.base_snapshot_id)
+            .filter(|b| !b.is_empty());
+        Some(backups::create_backup(
+            &project_dir,
+            flp_path,
+            base.as_deref(),
+            BackupReason::Restore,
+            Some(backup_id),
+        )?)
+    } else {
+        None
+    };
+    backups::replace_file(flp_path, &bytes)?;
+    let pending = PendingReload {
+        snapshot_id: restored.base_snapshot_id.clone(),
+        backup_id: safety.map(|s| s.backup_id),
+        reason: BackupReason::Restore,
+        since_ms: unix_ms(),
+    };
+    let base = restored.base_snapshot_id.clone().unwrap_or_default();
+    write_workspace_record(&project_dir, session_id, &base, Some(pending))?;
+    Ok(restored)
+}
+
+/// After FL Studio saved the old project over a pulled (or restored) version, keep what was
+/// saved: the folder goes back to the base the replaced file had, and nothing is pending.
+pub fn keep_local_after_reload(flp_path: &Path, session_id: &str) -> Result<(), SyncError> {
+    let (project_dir, flp_name) = split_project_path(flp_path)?;
+    let Some(pending) =
+        read_workspace_record(&project_dir, session_id).and_then(|r| r.pending_reload)
+    else {
+        return Ok(());
+    };
+    let base = pending
+        .backup_id
+        .as_deref()
+        .and_then(|id| backups::find_backup(&project_dir, &flp_name, id).ok())
+        .and_then(|(info, _)| info.base_snapshot_id)
+        .unwrap_or_default();
+    write_workspace_record(&project_dir, session_id, &base, None)
+}
+
+fn split_project_path(flp_path: &Path) -> Result<(PathBuf, String), SyncError> {
+    let dir = flp_path
+        .parent()
+        .ok_or_else(|| SyncError::BadRequest(format!("{} has no folder", flp_path.display())))?;
+    let name = flp_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    Ok((dir.to_path_buf(), name))
+}
+
+/// True when two versions have no musical differences (what the unpushed banner compares).
+fn same_music(a: &ProjectManifest, b: &ProjectManifest) -> bool {
+    flint_flp::diff_manifests(a, b).summary_lines.is_empty()
+}
+
 /// `path`, or `name-2.ext`, `name-3.ext`, ... - the first one that does not exist yet.
 fn unique_file(path: &Path) -> PathBuf {
     if !path.exists() {
@@ -1810,7 +1978,10 @@ fn choose_parent(
         }
         return Ok((Some(explicit), ParentSource::Explicit));
     }
-    if let Some(rec) = read_workspace_record(project_dir, session_id) {
+    // An empty base means "not known" (a restored backup that predates any pull or push).
+    if let Some(rec) =
+        read_workspace_record(project_dir, session_id).filter(|r| !r.base_snapshot_id.is_empty())
+    {
         return Ok((Some(rec.base_snapshot_id), ParentSource::Workspace));
     }
     Ok(match existing.last() {

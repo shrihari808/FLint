@@ -7,11 +7,12 @@ mod session;
 pub use backups::{list_backups, BACKUPS_KEPT};
 
 pub use node::{write_private_file, NetworkMode, NodeOptions, SyncNode};
+pub use session::{keep_local_after_reload, restore_backup, set_pending_reload};
 pub use session::{
     read_workspace_record, LocalSession, ParentSource, PrefetchReport, PrefetchScope, PruneReport,
-    PullOptions, PullResult, PushOptions, PushPreview, PushResult, RotateResult, SessionCreated,
-    SessionEvent, SessionMeta, ShareOptions, TransferProgress, WorkingCopyTarget, WorkspaceRecord,
-    WORKSPACE_DIR,
+    PullOptions, PullResult, PushOptions, PushPreview, PushResult, ReloadCheck, RotateResult,
+    SessionCreated, SessionEvent, SessionMeta, ShareOptions, TransferProgress, WorkingCopyTarget,
+    WorkspaceRecord, WORKSPACE_DIR,
 };
 
 use thiserror::Error;
