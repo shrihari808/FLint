@@ -506,6 +506,12 @@ impl SyncNode {
         else {
             return Ok(ReloadCheck::NothingPending);
         };
+        // Only a save made after the file was replaced says anything. The watcher can report
+        // FLint's own write before the server has marked it as its own, and that file has the
+        // new version's music: it must not count as "reopened in FL Studio".
+        if !modified_after(flp_path, pending.since_ms) {
+            return Ok(ReloadCheck::StillPending);
+        }
         let saved = flint_flp::parse_flp_path(flp_path)?;
         let replaced = pending
             .backup_id
@@ -1837,8 +1843,25 @@ fn write_workspace_record(
         updated_at: unix_now(),
         pending_reload,
     };
-    std::fs::write(path, serde_json::to_vec_pretty(&rec)?)?;
+    // Write a temp file and rename it over the record, so a reader (a status request, the
+    // watcher) never sees a half-written record and falls back to "based on the newest".
+    let tmp = path.with_extension(format!("json.{}.tmp", Ulid::new()));
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&rec)?)?;
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
+}
+
+/// True when `path` was modified after `since_ms` (unix milliseconds). A file FLint wrote
+/// itself just before recording `since_ms` is not.
+fn modified_after(path: &Path, since_ms: u64) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .is_some_and(|d| d.as_millis() > u128::from(since_ms))
 }
 
 /// How far a `peers/<node>/env` record can be trusted (ordered: higher is better).
@@ -2448,6 +2471,40 @@ mod tests {
         let rec = read_workspace_record(&dir, "sess").unwrap();
         assert_eq!(rec.base_snapshot_id, "01SNAP");
         assert!(read_workspace_record(&dir, "other").is_none());
+        // Rewriting leaves no temp files behind.
+        write_workspace_record(&dir, "sess", "01NEXT", None).unwrap();
+        assert_eq!(
+            read_workspace_record(&dir, "sess")
+                .unwrap()
+                .base_snapshot_id,
+            "01NEXT"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(dir.join(WORKSPACE_DIR))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_saves_after_the_replacement_count() {
+        let dir = std::env::temp_dir().join(format!("flint_mod_{}", Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("song.flp");
+        std::fs::write(&file, b"x").unwrap();
+        let at = |ms: u64| UNIX_EPOCH + Duration::from_millis(ms);
+        File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(at(1_000_000))
+            .unwrap();
+        assert!(modified_after(&file, 999_999));
+        assert!(!modified_after(&file, 1_000_000), "FLint's own write");
+        assert!(!modified_after(&file, 2_000_000));
+        assert!(!modified_after(&dir.join("missing.flp"), 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
