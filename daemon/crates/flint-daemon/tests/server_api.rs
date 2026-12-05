@@ -1463,3 +1463,103 @@ async fn watcher_retries_missing_folders_and_reports_save_as_copies() {
     server.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Testing log #8: two pulls without reloading in between, then FL Studio saves the project it
+/// still has open (from before the first pull). That is still "saved over a pull", and "Keep
+/// mine" goes back to the base from before the first pull.
+#[tokio::test(flavor = "multi_thread")]
+async fn saving_over_two_pulls_without_reload_is_caught() {
+    let base = temp_base("two_pulls");
+    let project = base.join("Song");
+    std::fs::create_dir_all(project.join("Samples")).unwrap();
+    std::fs::write(project.join("Samples").join("Kick.wav"), b"RIFF_KICK").unwrap();
+    let flp = project.join("song.flp");
+    let kick = r"Samples\Kick.wav";
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut config = ServerConfig::new(base.join("daemon"));
+    config.port = Some(0);
+    config.network = NetworkMode::LocalOnly;
+    config.write_info_file = false;
+    config.scan_plugins = false;
+    config.watch_debounce = Duration::from_millis(200);
+    let server = server::start(config).await.expect("start server");
+    let client = Client::new(&server);
+    let mut events = client.events().await;
+
+    let (_, created) = client.post("/sessions", json!({"name": "Song"})).await;
+    let sid = created["session_id"].as_str().unwrap().to_string();
+    let mine = "d00dfeedd00dfeedd00dfeedd00dfeed";
+    std::fs::write(&flp, build_test_flp(120_000, &[kick])).unwrap();
+    let (status, _) = client
+        .send(
+            reqwest::Method::PUT,
+            &format!("/bindings/{mine}"),
+            json!({"session_id": sid, "flp_path": flp}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let v1 = push_and_wait(&client, &sid, &flp, "v1").await;
+    std::fs::write(&flp, build_test_flp(124_000, &[kick])).unwrap();
+    let v2 = push_and_wait(&client, &sid, &flp, "v2").await;
+    std::fs::write(&flp, build_test_flp(128_000, &[kick])).unwrap();
+    let v3 = push_and_wait(&client, &sid, &flp, "v3").await;
+    wait_status(&client, mine, 10, "v3 as base", |s| {
+        s["base_snapshot_id"] == v3.as_str()
+    })
+    .await;
+
+    // What FL Studio has open: unpushed work on v3.
+    let open_in_fl = build_test_flp(130_000, &[kick]);
+    std::fs::write(&flp, &open_in_fl).unwrap();
+    wait_event(&mut events, 15, "the unpushed save", |e| {
+        e["type"] == "flp_modified_on_disk" && e["diff_summary"].to_string().contains("130")
+    })
+    .await;
+
+    // Pull v1, do not reload, pull v2: the second backup holds v1, not what FL Studio has open.
+    let first = pull_working_copy(
+        &client,
+        &sid,
+        json!({"snapshot_id": v1, "binding_id": mine}),
+    )
+    .await;
+    pull_working_copy(
+        &client,
+        &sid,
+        json!({"snapshot_id": v2, "binding_id": mine}),
+    )
+    .await;
+    let (_, pending) = client.get(&format!("/bindings/{mine}")).await;
+    assert_eq!(
+        pending["reload_required"]["snapshot_id"],
+        v2.as_str(),
+        "{pending}"
+    );
+    assert_eq!(
+        pending["reload_required"]["open_backup_id"],
+        first.backup_id.as_deref().unwrap(),
+        "{pending}"
+    );
+
+    std::fs::write(&flp, &open_in_fl).unwrap();
+    let undone = wait_event(&mut events, 15, "pull_overwritten", |e| {
+        e["type"] == "pull_overwritten"
+    })
+    .await;
+    assert_eq!(undone["binding_id"], mine);
+    assert_eq!(undone["snapshot_id"], v2.as_str());
+
+    let (status, kept) = client
+        .post(
+            &format!("/bindings/{mine}/reload-state"),
+            json!({"action": "keep_local"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{kept}");
+    assert_eq!(kept["reload_required"], Value::Null);
+    assert_eq!(kept["base_snapshot_id"], v3.as_str(), "{kept}");
+
+    server.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&base);
+}

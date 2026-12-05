@@ -513,17 +513,19 @@ impl SyncNode {
             return Ok(ReloadCheck::StillPending);
         }
         let saved = flint_flp::parse_flp_path(flp_path)?;
-        let replaced = pending
-            .backup_id
-            .as_deref()
-            .and_then(|id| backups::find_backup(&project_dir, &flp_name, id).ok());
         // The backup that was restored is named by the safety backup of the replaced file.
         let restored_backup_id = match pending.reason {
-            BackupReason::Restore => replaced
-                .as_ref()
-                .and_then(|(info, _)| info.replaced_by.clone()),
+            BackupReason::Restore => pending
+                .backup_id
+                .as_deref()
+                .and_then(|id| backups::find_backup(&project_dir, &flp_name, id).ok())
+                .and_then(|(info, _)| info.replaced_by),
             BackupReason::Pull => None,
         };
+        // What FL Studio has open: saving it unchanged writes this back.
+        let open = pending
+            .open_backup()
+            .and_then(|id| backups::find_backup(&project_dir, &flp_name, id).ok());
         let new_version = match pending.reason {
             BackupReason::Pull => match pending.snapshot_id.as_deref() {
                 Some(id) => self
@@ -546,8 +548,8 @@ impl SyncNode {
             set_pending_reload(&project_dir, session_id, None)?;
             return Ok(ReloadCheck::Reloaded);
         }
-        if let Some((_, replaced_path)) = replaced {
-            let old = flint_flp::parse_flp_path(replaced_path)?;
+        if let Some((_, open_path)) = open {
+            let old = flint_flp::parse_flp_path(open_path)?;
             if same_music(&old, &saved) && !same_music(&old, &new_version) {
                 return Ok(ReloadCheck::Overwritten {
                     pending,
@@ -735,8 +737,12 @@ impl SyncNode {
             }
         };
 
+        let record = read_workspace_record(&project_dir, session_id);
+        // Pulled again before FL Studio reopened the last pull: what FL Studio has open is
+        // still the project from before that pull, not the file being replaced now.
+        let still_open = still_open_backup(record.as_ref());
         let backup = if replacing {
-            let base = read_workspace_record(&project_dir, session_id).map(|r| r.base_snapshot_id);
+            let base = record.map(|r| r.base_snapshot_id);
             Some(backups::create_backup(
                 &project_dir,
                 &flp_path,
@@ -827,6 +833,7 @@ impl SyncNode {
             backup_id: backup.as_ref().map(|b| b.backup_id.clone()),
             reason: BackupReason::Pull,
             since_ms: unix_ms(),
+            open_backup_id: still_open,
         };
         write_workspace_record(&project_dir, session_id, &snapshot.id, Some(pending))?;
 
@@ -1948,10 +1955,10 @@ pub fn restore_backup(
     let (project_dir, flp_name) = split_project_path(flp_path)?;
     let (restored, path) = backups::find_backup(&project_dir, &flp_name, backup_id)?;
     let bytes = std::fs::read(&path)?;
+    let record = read_workspace_record(&project_dir, session_id);
+    let still_open = still_open_backup(record.as_ref());
     let safety = if flp_path.is_file() {
-        let base = read_workspace_record(&project_dir, session_id)
-            .map(|r| r.base_snapshot_id)
-            .filter(|b| !b.is_empty());
+        let base = record.map(|r| r.base_snapshot_id).filter(|b| !b.is_empty());
         Some(backups::create_backup(
             &project_dir,
             flp_path,
@@ -1968,6 +1975,7 @@ pub fn restore_backup(
         backup_id: safety.map(|s| s.backup_id),
         reason: BackupReason::Restore,
         since_ms: unix_ms(),
+        open_backup_id: still_open,
     };
     let base = restored.base_snapshot_id.clone().unwrap_or_default();
     write_workspace_record(&project_dir, session_id, &base, Some(pending))?;
@@ -1984,8 +1992,7 @@ pub fn keep_local_after_reload(flp_path: &Path, session_id: &str) -> Result<(), 
         return Ok(());
     };
     let base = pending
-        .backup_id
-        .as_deref()
+        .open_backup()
         .and_then(|id| backups::find_backup(&project_dir, &flp_name, id).ok())
         .and_then(|(info, _)| info.base_snapshot_id)
         .unwrap_or_default();
@@ -2003,9 +2010,19 @@ fn split_project_path(flp_path: &Path) -> Result<(PathBuf, String), SyncError> {
     Ok((dir.to_path_buf(), name))
 }
 
-/// True when two versions have no musical differences (what the unpushed banner compares).
+/// True when two versions have no musical differences, whichever FL Studio version saved
+/// each file (opening a project in another version and saving it changes no music).
 fn same_music(a: &ProjectManifest, b: &ProjectManifest) -> bool {
-    flint_flp::diff_manifests(a, b).summary_lines.is_empty()
+    let diff = flint_flp::diff_manifests(a, b);
+    diff.summary_lines.len() == usize::from(diff.fl_version_changed.is_some())
+}
+
+/// When the folder's file was replaced and FL Studio has not reopened it yet: the backup of
+/// the project FL Studio still has open (to carry over to the next replacement).
+fn still_open_backup(record: Option<&WorkspaceRecord>) -> Option<String> {
+    record
+        .and_then(|r| r.pending_reload.as_ref())
+        .and_then(|p| p.open_backup().map(str::to_string))
 }
 
 /// `path`, or `name-2.ext`, `name-3.ext`, ... - the first one that does not exist yet.

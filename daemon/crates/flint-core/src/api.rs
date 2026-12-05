@@ -415,6 +415,18 @@ pub struct PendingReload {
     pub reason: BackupReason,
     /// When the file was replaced (unix milliseconds).
     pub since_ms: u64,
+    /// Backup of the project FL Studio still has open, when the file was replaced more than
+    /// once without a reload in between (pull, then pull again): `backup_id` then holds an
+    /// earlier pulled version, not what a save in FL Studio would write back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_backup_id: Option<String>,
+}
+
+impl PendingReload {
+    /// Backup of the project FL Studio has open (what saving there would write back).
+    pub fn open_backup(&self) -> Option<&str> {
+        self.open_backup_id.as_deref().or(self.backup_id.as_deref())
+    }
 }
 
 /// What replaced a project file.

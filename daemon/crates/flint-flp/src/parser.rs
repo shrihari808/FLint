@@ -383,11 +383,19 @@ pub fn parse_flp_bytes(bytes: &[u8]) -> Result<ProjectManifest, FlpError> {
                         }
                     }
                     DATA_PLUGIN_STATE => {
+                        // FLint's own state (binding id, role) is not music: never report it
+                        // as "settings changed" (an empty hash is ignored by the diff).
                         collect_flint_states(payload, &mut flint_instances);
+                        let state_hash = if find_bytes(payload, b"<FLintState").is_some() {
+                            String::new()
+                        } else {
+                            short_hash(payload)
+                        };
                         match ctx {
                             ParseContext::Channel(ch_idx) => {
                                 if let Some(ch) = channels.get_mut(&ch_idx) {
-                                    ch.plugin_state_hash = Some(short_hash(payload));
+                                    ch.plugin_state_hash =
+                                        Some(state_hash).filter(|h| !h.is_empty());
                                     let is_wrapper = ch
                                         .plugin_name
                                         .as_deref()
@@ -408,7 +416,7 @@ pub fn parse_flp_bytes(bytes: &[u8]) -> Result<ProjectManifest, FlpError> {
                                 }
                             }
                             ParseContext::MixerInsert(_) => {
-                                pending_slot.state_hash = Some(short_hash(payload));
+                                pending_slot.state_hash = Some(state_hash);
                                 let is_wrapper = pending_slot
                                     .plugin_name
                                     .as_deref()
@@ -1264,6 +1272,24 @@ mod tests {
             ]
         );
         assert_eq!(parse_flp_bytes(&bytes).unwrap().flint_saved(), Some(true));
+    }
+
+    #[test]
+    fn flint_own_state_is_never_a_settings_change() {
+        // Same project, FLint's state differs (another instance id, another role).
+        let a = parse_flp_bytes(&build_flp_with_plugin_states(&[&flint_xml(
+            "0123456789abcdef0123456789abcdef",
+            "master",
+        )]))
+        .unwrap();
+        let b = parse_flp_bytes(&build_flp_with_plugin_states(&[&flint_xml(
+            "fedcba9876543210fedcba9876543210",
+            "track",
+        )]))
+        .unwrap();
+        let diff = crate::diff_manifests(&a, &b);
+        assert!(diff.summary_lines.is_empty(), "{:?}", diff.summary_lines);
+        assert!(diff.changed_plugin_settings.is_empty());
     }
 
     #[test]
