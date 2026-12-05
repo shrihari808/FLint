@@ -5,7 +5,8 @@ mod parser;
 
 pub use diff::diff_manifests;
 pub use parser::{
-    flint_instances, list_events, parse_flp_bytes, parse_flp_path, rewrite_sample_paths, FlpEvent,
+    flint_instances, keep_flint_window_state, list_events, parse_flp_bytes, parse_flp_path,
+    rewrite_sample_paths, FlpEvent,
 };
 
 use thiserror::Error;

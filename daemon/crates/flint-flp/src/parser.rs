@@ -29,6 +29,9 @@ const TEXT_DATA_PATH: u8 = 202;
 const TEXT_DISPLAY_NAME: u8 = 203;
 const TEXT_INSERT_NAME: u8 = 204;
 
+/// FL Studio's settings for a plugin's window and wrapper (position, detached, minimized,
+/// ...), saved just before the plugin's own state.
+const DATA_PLUGIN_WRAPPER: u8 = 212;
 const DATA_PLUGIN_STATE: u8 = 213;
 const DATA_PATTERN_NOTES: u8 = 224;
 /// Every mixer insert's parameters (fader, pan, EQ, routing, slot mix), 12-byte records.
@@ -787,6 +790,120 @@ fn short_hash(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex()[..16].to_string()
 }
 
+/// One event's position in an `.flp` buffer.
+struct EventSpan {
+    start: usize,
+    id: u8,
+    payload: std::ops::Range<usize>,
+}
+
+/// The data chunk's offset, its end, and every event in it.
+fn scan_events(bytes: &[u8]) -> Result<(usize, usize, Vec<EventSpan>), FlpError> {
+    if bytes.len() < 22 || &bytes[0..4] != b"FLhd" {
+        return Err(FlpError::InvalidHeader);
+    }
+    let header_len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let data = 8usize.saturating_add(header_len);
+    if bytes.len() < data.saturating_add(8) || &bytes[data..data + 4] != b"FLdt" {
+        return Err(FlpError::InvalidDataChunk);
+    }
+    let data_len = u32::from_le_bytes([
+        bytes[data + 4],
+        bytes[data + 5],
+        bytes[data + 6],
+        bytes[data + 7],
+    ]) as usize;
+    let mut pos = data + 8;
+    let end = pos.saturating_add(data_len).min(bytes.len());
+    let mut events = Vec::new();
+    while pos < end {
+        let start = pos;
+        let id = bytes[pos];
+        pos += 1;
+        let len = match id {
+            0..=63 => 1,
+            64..=127 => 2,
+            128..=191 => 4,
+            _ => read_varint(bytes, &mut pos, end)?,
+        };
+        if pos.saturating_add(len) > end {
+            return Err(FlpError::UnexpectedEof(pos));
+        }
+        events.push(EventSpan {
+            start,
+            id,
+            payload: pos..pos + len,
+        });
+        pos += len;
+    }
+    Ok((data, end, events))
+}
+
+/// For each FLint saved in `bytes`: its binding id and the index (in `events`) of the wrapper
+/// event saved for that plugin.
+fn flint_wrapper_events(bytes: &[u8], events: &[EventSpan]) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    let mut wrapper: Option<usize> = None;
+    for (i, e) in events.iter().enumerate() {
+        match e.id {
+            // A new channel, mixer insert or effect slot: another plugin's events follow.
+            WORD_NEW_CHAN | DATA_INSERT_PARAMS | WORD_SLOT_INDEX => wrapper = None,
+            DATA_PLUGIN_WRAPPER => wrapper = Some(i),
+            DATA_PLUGIN_STATE => {
+                let mut found = Vec::new();
+                collect_flint_states(&bytes[e.payload.clone()], &mut found);
+                if let (Some(w), Some(first)) = (wrapper, found.first()) {
+                    out.push((first.binding_id.clone(), w));
+                }
+                wrapper = None;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A pulled project carries FL Studio's window settings for FLint (position, detached,
+/// minimized) from the computer that pushed it, so FLint could reopen minimized or off screen
+/// (testing log #9). Put back the settings each FLint had in `local`, the project this
+/// computer had open. Returns the new bytes and how many FLint windows were kept.
+pub fn keep_flint_window_state(pulled: &[u8], local: &[u8]) -> Result<(Vec<u8>, usize), FlpError> {
+    let (_, _, local_events) = scan_events(local)?;
+    let local_wrappers: BTreeMap<String, &[u8]> = flint_wrapper_events(local, &local_events)
+        .into_iter()
+        .map(|(id, i)| (id, &local[local_events[i].payload.clone()]))
+        .collect();
+    let (data, end, events) = scan_events(pulled)?;
+    let mut replace: BTreeMap<usize, &[u8]> = BTreeMap::new();
+    for (id, i) in flint_wrapper_events(pulled, &events) {
+        if let Some(mine) = local_wrappers.get(&id) {
+            if *mine != &pulled[events[i].payload.clone()] {
+                replace.insert(i, mine);
+            }
+        }
+    }
+    if replace.is_empty() {
+        return Ok((pulled.to_vec(), 0));
+    }
+    let mut out_events: Vec<u8> = Vec::with_capacity(end - data);
+    for (i, e) in events.iter().enumerate() {
+        match replace.get(&i) {
+            Some(mine) => {
+                out_events.push(e.id);
+                write_varint(&mut out_events, mine.len());
+                out_events.extend_from_slice(mine);
+            }
+            None => out_events.extend_from_slice(&pulled[e.start..e.payload.end]),
+        }
+    }
+    let mut out = Vec::with_capacity(pulled.len() + 64);
+    out.extend_from_slice(&pulled[..data + 4]);
+    out.extend_from_slice(&(out_events.len() as u32).to_le_bytes());
+    out.extend_from_slice(&out_events);
+    out.extend_from_slice(&pulled[end..]);
+    Ok((out, replace.len()))
+}
+
 fn write_varint(out: &mut Vec<u8>, mut len: usize) {
     loop {
         let mut b = (len & 0x7F) as u8;
@@ -1512,6 +1629,78 @@ mod tests {
         let before = list_events(&a).unwrap();
         assert_eq!(before.len(), events.len());
         assert_ne!(before.last().unwrap().hash, auto.hash);
+    }
+
+    /// Mixer slots, each with a wrapper event (window settings) and a plugin state.
+    fn flp_with_wrapped_slots(slots: &[(&[u8], &str)]) -> Vec<u8> {
+        let mut dt = Vec::new();
+        dt.push(TEXT_VERSION);
+        let ver = b"24.2.2.4597\0";
+        push_varint(&mut dt, ver.len());
+        dt.extend_from_slice(ver);
+        dt.push(DATA_INSERT_PARAMS);
+        push_varint(&mut dt, 12);
+        dt.extend_from_slice(&[0u8; 12]);
+        for (slot, (wrapper, state)) in slots.iter().enumerate() {
+            push_utf16_event(&mut dt, TEXT_PLUGIN_NAME, "Fruity Wrapper");
+            dt.push(DATA_PLUGIN_WRAPPER);
+            push_varint(&mut dt, wrapper.len());
+            dt.extend_from_slice(wrapper);
+            dt.push(DATA_PLUGIN_STATE);
+            push_varint(&mut dt, state.len());
+            dt.extend_from_slice(state.as_bytes());
+            dt.push(WORD_SLOT_INDEX);
+            dt.extend_from_slice(&(slot as u16).to_le_bytes());
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"FLhd");
+        out.extend_from_slice(&6u32.to_le_bytes());
+        out.extend_from_slice(&0i16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&96u16.to_le_bytes());
+        out.extend_from_slice(b"FLdt");
+        out.extend_from_slice(&(dt.len() as u32).to_le_bytes());
+        out.extend_from_slice(&dt);
+        out
+    }
+
+    #[test]
+    fn a_pull_keeps_this_computers_flint_window() {
+        let flint = flint_xml("0123456789abcdef0123456789abcdef", "master");
+        let other = "OTHER PLUGIN STATE";
+        // Pushed from the other computer: FLint minimized there, another effect after it.
+        let pulled = flp_with_wrapped_slots(&[(b"theirs-minimized", &flint), (b"their-fx", other)]);
+        // What this computer had open: FLint's window docked and visible.
+        let local = flp_with_wrapped_slots(&[(b"mine-docked", &flint), (b"my-fx-window", other)]);
+
+        let (kept, n) = keep_flint_window_state(&pulled, &local).unwrap();
+        assert_eq!(n, 1);
+        let wrappers: Vec<Vec<u8>> = {
+            let (_, _, events) = scan_events(&kept).unwrap();
+            events
+                .iter()
+                .filter(|e| e.id == DATA_PLUGIN_WRAPPER)
+                .map(|e| kept[e.payload.clone()].to_vec())
+                .collect()
+        };
+        // FLint's window is this computer's; the other effect's is untouched.
+        assert_eq!(
+            wrappers,
+            vec![b"mine-docked".to_vec(), b"their-fx".to_vec()]
+        );
+        // Nothing musical changed, and the file still parses the same.
+        let a = parse_flp_bytes(&pulled).unwrap();
+        let b = parse_flp_bytes(&kept).unwrap();
+        assert!(crate::diff_manifests(&a, &b).summary_lines.is_empty());
+        assert_eq!(a.flint_instances, b.flint_instances);
+
+        // No FLint of the same binding in the local project: nothing to keep.
+        let elsewhere = flp_with_wrapped_slots(&[(
+            b"x",
+            &flint_xml("fedcba9876543210fedcba9876543210", "master"),
+        )]);
+        let (same, n) = keep_flint_window_state(&pulled, &elsewhere).unwrap();
+        assert_eq!((same, n), (pulled.clone(), 0));
     }
 
     #[test]

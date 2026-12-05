@@ -827,6 +827,26 @@ impl SyncNode {
                 rewritten_sample_paths = count;
             }
         }
+        // Keep this computer's FLint window (position, detached, minimized) rather than the
+        // pusher's (testing log #9), from the project FL Studio has open: the file being
+        // replaced, or the one before an earlier pull that was not reloaded yet.
+        if replacing {
+            let open_path = still_open
+                .as_deref()
+                .zip(flp_path.file_name())
+                .and_then(|(id, name)| {
+                    backups::find_backup(&project_dir, &name.to_string_lossy(), id).ok()
+                })
+                .map(|(_, path)| path)
+                .unwrap_or_else(|| flp_path.clone());
+            if let Ok(local) = std::fs::read(&open_path) {
+                if let Ok((kept, n)) = flint_flp::keep_flint_window_state(&bytes, &local) {
+                    if n > 0 {
+                        bytes = kept;
+                    }
+                }
+            }
+        }
         let flint_instances = flint_flp::flint_instances(&bytes).unwrap_or_default();
         backups::replace_file(&flp_path, &bytes)?;
         files_written += 1;
