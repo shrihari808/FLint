@@ -30,7 +30,18 @@ impl ProjectWatcher {
     pub fn new() -> notify::Result<(Self, mpsc::UnboundedReceiver<PathBuf>)> {
         let (tx, rx) = mpsc::unbounded_channel();
         let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-            let Ok(event) = res else { return };
+            let event = match res {
+                Ok(event) => event,
+                Err(err) => {
+                    tracing::warn!("file watcher error: {err}");
+                    return;
+                }
+            };
+            if event.need_rescan() {
+                // The OS dropped or merged events (macOS then reports the folder, not the
+                // file): `bindings_for` maps a watched folder to every project in it.
+                tracing::info!("file watcher asked for a rescan: {:?}", event.paths);
+            }
             if matches!(event.kind, EventKind::Access(_)) {
                 return;
             }
@@ -99,18 +110,25 @@ impl ProjectWatcher {
         }
     }
 
-    /// Bindings whose `.flp` is `changed_path`.
+    /// Bindings whose `.flp` is `changed_path`, or every binding in it when `changed_path` is
+    /// a watched folder (the OS reports the folder when it merged or dropped file events).
     pub fn bindings_for(&self, changed_path: &Path) -> Vec<String> {
-        let Some(key) = normalize(changed_path) else {
+        // Resolve the paths before taking the lock (both touch the file system).
+        let key = normalize(changed_path);
+        let as_dir = std::fs::canonicalize(changed_path).ok();
+        let state = self.state.lock().unwrap();
+        if let Some(set) = key.and_then(|key| state.by_file.get(&key)) {
+            return set.iter().cloned().collect();
+        }
+        let Some(dir) = as_dir.filter(|d| state.dirs.contains_key(d)) else {
             return Vec::new();
         };
-        self.state
-            .lock()
-            .unwrap()
-            .by_file
-            .get(&key)
-            .map(|set| set.iter().cloned().collect())
-            .unwrap_or_default()
+        state
+            .by_binding
+            .iter()
+            .filter(|(_, (_, watched))| *watched == dir)
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 }
 
@@ -160,6 +178,9 @@ mod tests {
             assert_eq!(watcher.bindings_for(&dir.join("TRACK.FLP")).len(), 2);
         }
         assert!(watcher.bindings_for(&dir.join("Other.flp")).is_empty());
+        // macOS reports the folder when it merged events: every project in it may have changed.
+        assert_eq!(watcher.bindings_for(&dir).len(), 2);
+        assert!(watcher.bindings_for(&dir.join("Backup")).is_empty());
 
         std::fs::write(&flp, b"v2").unwrap();
         let reported = tokio::time::timeout(Duration::from_secs(10), async {

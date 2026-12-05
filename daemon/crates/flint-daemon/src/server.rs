@@ -1857,14 +1857,26 @@ async fn debounce_saves(
                     due.iter().filter(|(_, at)| **at <= now).map(|(id, _)| id.clone()).collect();
                 for id in ready {
                     due.remove(&id);
-                    match id.strip_prefix(COPY_KEY) {
-                        Some(path) => check_for_copy(&state, FsPath::new(path)),
-                        None => on_flp_saved(&state, &id).await,
+                    // In its own task: a panic while handling one save fails that save only.
+                    // Before, it ended this loop and no save was detected again until the
+                    // daemon restarted, without a word in the log.
+                    let st = state.clone();
+                    let key = id.clone();
+                    let handled = tokio::spawn(async move {
+                        match key.strip_prefix(COPY_KEY) {
+                            Some(path) => check_for_copy(&st, FsPath::new(path)),
+                            None => on_flp_saved(&st, &key).await,
+                        }
+                    })
+                    .await;
+                    if let Err(err) = handled {
+                        tracing::error!("handling a save of {id} failed: {err}");
                     }
                 }
             }
         }
     }
+    tracing::warn!("the file watcher stopped: saves will not be detected until FLint restarts");
 }
 
 /// Prefix of debounce keys for unbound `.flp` files (binding ids never contain ':').
@@ -1960,6 +1972,10 @@ async fn on_flp_saved(state: &AppState, binding_id: &str) {
     let still_current = file_stamp(&status.binding.flp_path) == stamp
         && state.last_saved.lock().unwrap().get(binding_id) == Some(&stamp);
     if !still_current {
+        tracing::info!(
+            "{} changed again while it was being read; the next check reports it",
+            status.binding.flp_path.display()
+        );
         return;
     }
     let overwritten = match check {
@@ -1977,6 +1993,20 @@ async fn on_flp_saved(state: &AppState, binding_id: &str) {
         status.binding.session_id.clone(),
         status.binding.flp_path.to_string_lossy().to_string(),
     );
+    // One line per save, so a log shows whether FLint saw it and what it found.
+    // (A status error is logged by emit_project_status.)
+    match &status.unpushed_changes {
+        Some(changes) => tracing::info!(
+            "saved: {flp_path} (binding {binding_id}): {} unpushed change(s){}",
+            changes.len(),
+            if overwritten.is_some() {
+                ", old project saved over a pull"
+            } else {
+                ""
+            }
+        ),
+        None => tracing::info!("saved: {flp_path} (binding {binding_id})"),
+    }
     emit_project_status(state, status);
     if let Some((pending, restore_backup_id)) = overwritten {
         state.emit(DaemonEvent::PullOverwritten {

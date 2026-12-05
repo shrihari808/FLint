@@ -157,6 +157,17 @@ fn init_logging(log_dir: &Path) -> anyhow::Result<tracing_appender::non_blocking
         )
         .with(filter)
         .init();
+    // A daemon started at login has no terminal: without this, a panic in a background task
+    // (which ends only that task) would leave no trace anywhere.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        tracing::error!(
+            "panic in thread {}: {info}",
+            thread.name().unwrap_or("unnamed")
+        );
+        default_hook(info);
+    }));
     Ok(guard)
 }
 
