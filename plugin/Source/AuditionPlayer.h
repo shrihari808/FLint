@@ -114,6 +114,10 @@ private:
 
     // Smoothed linear gain on audio thread to prevent clicks on start/stop/toggle
     float currentOutputGain = 0.0f;
+    // Smoothed level of the project's own sound (1 = untouched, 0 = muted while previewing).
+    float projectGain = 1.0f;
+
+    void duckProject (juce::AudioBuffer<float>& buffer, bool previewing) noexcept;
 
     mutable juce::CriticalSection metaLock;
     juce::String currentSnapshotId;   // requested (may still be loading)

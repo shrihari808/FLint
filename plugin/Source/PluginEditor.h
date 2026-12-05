@@ -293,7 +293,7 @@ private:
     juce::Label auditionLabel;
     juce::TextButton auditionPlayPauseBtn { "Pause" };
     juce::TextButton auditionStopBtn      { "Stop" };
-    juce::ToggleButton loudnessMatchToggle { "Match -14 dB" };
+    juce::ToggleButton loudnessMatchToggle { "Same loudness" };
 
     juce::Viewport timelineViewport;
     flint::TimelineListComponent timelineList;

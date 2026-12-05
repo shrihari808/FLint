@@ -7,6 +7,7 @@
 
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "ChoiceOverlay.h"
 
 using namespace flint;
 
@@ -279,20 +280,21 @@ void FLintAudioProcessorEditor::UnpushedBanner::paint (juce::Graphics& g)
 
 namespace
 {
-/** A dialog with two or three buttons. The callback gets 1 for the first button, 2 for the
-    second, and 0 for the last one (Cancel) or Escape. */
+/** A question with two or three buttons, drawn inside FLint's window (flint::ChoiceOverlay).
+    The callback gets 1 for the first button, 2 for the second, and 0 for the last one
+    (Cancel) or Escape. */
 void askChoice (juce::Component* parent, const juce::String& title, const juce::String& message,
                 juce::MessageBoxIconType icon, const juce::StringArray& buttons,
                 std::function<void (int)> onResult)
 {
-    auto* window = new juce::AlertWindow (title, message, icon, parent);
-    for (int i = 0; i < buttons.size(); ++i)
+    if (parent == nullptr)
     {
-        const bool last = (i == buttons.size() - 1);
-        window->addButton (buttons[i], last ? 0 : i + 1,
-                           last ? juce::KeyPress (juce::KeyPress::escapeKey) : juce::KeyPress());
+        if (onResult)
+            onResult (0);
+        return;
     }
-    window->enterModalState (true, juce::ModalCallbackFunction::create (std::move (onResult)), true);
+    const auto accent = icon == juce::MessageBoxIconType::WarningIcon ? palette::warning : palette::accent;
+    flint::ChoiceOverlay::show (*parent, title, message, accent, buttons, std::move (onResult));
 }
 
 /** Open a project in FL Studio. On macOS this is the FL Studio running FLint, not the app
@@ -415,8 +417,15 @@ FLintAudioProcessorEditor::FLintAudioProcessorEditor (FLintAudioProcessor& p)
 {
     setLookAndFeel (&lookAndFeel);
     setResizable (true, true);
-    setResizeLimits (460, 540, 980, 980);
-    setSize (540, 680);
+    setResizeLimits (460, 420, 980, 980);
+    {
+        // Fit the screen: FL Studio's detached plugin window does not shrink the editor, it
+        // cuts it off (testing log #12). Leave room for FL Studio's window title and borders.
+        int height = 680;
+        if (const auto* display = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay())
+            height = juce::jlimit (420, 680, display->userArea.getHeight() - 140);
+        setSize (540, height);
+    }
 
     // Header buttons
     styleSecondaryButton (roleButton);
@@ -684,7 +693,13 @@ FLintAudioProcessorEditor::FLintAudioProcessorEditor (FLintAudioProcessor& p)
     auditionStopBtn.onClick = [this]() { audioProcessor.getAuditionPlayer().stop(); };
 
     loudnessMatchToggle.setToggleState (audioProcessor.getAuditionPlayer().isLoudnessMatchEnabled(), juce::dontSendNotification);
-    loudnessMatchToggle.setTooltip ("Normalize A/B audition playback to -14 dBFS RMS so louder versions don't sound better by default");
+    loudnessMatchToggle.setTooltip ("On: every version plays at the same loudness (-14 dB RMS), so you compare the mix, "
+                                    "not the level. Turn it off to hear how loud each version really is.");
+    const juce::String routingTip = "Previews play through FL Studio's Master after FLint, with the project muted: "
+                                    "effects after FLint's slot and the Master fader change what you hear. "
+                                    "Put FLint in the last Master slot to hear previews as they were recorded.";
+    auditionPlayPauseBtn.setTooltip (routingTip);
+    auditionLabel.setTooltip (routingTip);
     loudnessMatchToggle.onClick = [this]()
     {
         audioProcessor.getAuditionPlayer().setLoudnessMatchEnabled (loudnessMatchToggle.getToggleState());
@@ -914,7 +929,7 @@ void FLintAudioProcessorEditor::timerCallback()
         if (! aud.loading && aud.loudnessMatched && aud.measuredRmsDb > -90.0f)
         {
             juce::String sign = (aud.appliedGainDb >= 0.0f) ? "+" : "";
-            lbl << "   (" << sign << juce::String (aud.appliedGainDb, 1) << " dB)";
+            lbl << "   (level matched " << sign << juce::String (aud.appliedGainDb, 1) << " dB)";
         }
         auditionLabel.setText (lbl, juce::dontSendNotification);
         auditionPlayPauseBtn.setButtonText (aud.playing ? "Pause" : "Play");
@@ -2160,15 +2175,11 @@ void FLintAudioProcessorEditor::handleRotate()
     if (! binding.has_value())
         return;
 
-    juce::AlertWindow::showOkCancelBox (
-        juce::MessageBoxIconType::WarningIcon,
-        "Rotate Session?",
+    askChoice (this, "Rotate Session?",
         "This copies history to a brand-new session namespace and stops syncing the old one.\n"
         "Send the new invite ticket only to collaborators who should keep access.",
-        "Rotate Session",
-        "Cancel",
-        this,
-        juce::ModalCallbackFunction::create ([sp = safeThis, sid = binding->sessionId, flp = binding->flpPath, outDir = binding->pullOutDir] (int result)
+        juce::MessageBoxIconType::WarningIcon, { "Rotate Session", "Cancel" },
+        [sp = safeThis, sid = binding->sessionId, flp = binding->flpPath, outDir = binding->pullOutDir] (int result)
         {
             if (sp == nullptr || result == 0)
                 return;
@@ -2188,7 +2199,7 @@ void FLintAudioProcessorEditor::handleRotate()
                               palette::online);
                 sp->refreshAllFromDaemon();
             });
-        }));
+        });
 }
 
 void FLintAudioProcessorEditor::handleSaveProfile()
@@ -2803,11 +2814,12 @@ void FLintAudioProcessorEditor::resized()
             captureStatusLabel.setBounds (recRow);
         }
 
-        // Phase 5: Audition A/B footer bar (docked at bottom of Timeline tab when active)
+        // Audition A/B bar, under the capture row: at the bottom it was cut off whenever FL
+        // Studio showed less of the window than its full height (testing log #12).
         if (auditionBar.isVisible())
         {
-            auto barArea = area.removeFromBottom (34);
-            area.removeFromBottom (4);
+            area.removeFromTop (6);
+            auto barArea = area.removeFromTop (34);
             auditionBar.setBounds (barArea);
 
             auto inner = auditionBar.getLocalBounds().reduced (4, 3);

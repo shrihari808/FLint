@@ -71,6 +71,7 @@ target_sources(FLint
         Source/AudioCaptureEngine.cpp
         Source/AuditionPlayer.h
         Source/AuditionPlayer.cpp
+        Source/ChoiceOverlay.h
         Source/DaemonTypes.h
         Source/DaemonClient.h
         Source/DaemonClient.cpp

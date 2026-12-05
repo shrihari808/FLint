@@ -101,6 +101,24 @@ void AuditionPlayer::stop()
     playheadSample.store (0, std::memory_order_relaxed);
 }
 
+void AuditionPlayer::duckProject (juce::AudioBuffer<float>& buffer, bool previewing) noexcept
+{
+    const float target = previewing ? 0.0f : 1.0f;
+    if (! previewing && projectGain >= 0.9999f)
+    {
+        projectGain = 1.0f;
+        return;
+    }
+    constexpr float kSmoothCoeff = 0.02f; // same click-free ramp as the preview gain
+    const int numChannels = buffer.getNumChannels();
+    for (int i = 0; i < buffer.getNumSamples(); ++i)
+    {
+        projectGain += (target - projectGain) * kSmoothCoeff;
+        for (int ch = 0; ch < numChannels; ++ch)
+            buffer.getWritePointer (ch)[i] *= projectGain;
+    }
+}
+
 void AuditionPlayer::mixIntoOutput (juce::AudioBuffer<float>& buffer) noexcept
 {
     const int numSamples  = buffer.getNumSamples();
@@ -110,6 +128,10 @@ void AuditionPlayer::mixIntoOutput (juce::AudioBuffer<float>& buffer) noexcept
 
     const bool isPlayingNow = playing.load (std::memory_order_acquire);
     const int slot = activeSlot.load (std::memory_order_acquire);
+
+    // A preview plays alone: with FL Studio playing, the project's own sound was mixed under
+    // it and the versions could not be told apart (testing log #13).
+    duckProject (buffer, isPlayingNow && slot >= 0 && slot <= 1);
 
     if (slot < 0 || slot > 1)
     {
