@@ -109,7 +109,7 @@ const MIXER_PARAM_PAN: u8 = 193;
 /// byte, a u16 holding the insert (bits 6..13) and the effect slot (bits 0..5), and an i32
 /// value.
 fn parse_mixer_params(payload: &[u8], out: &mut BTreeMap<u16, MixerLevels>) {
-    for rec in payload.chunks_exact(12) {
+    for rec in payload.as_chunks::<12>().0 {
         let id = rec[4];
         let channel_data = u16::from_le_bytes([rec[6], rec[7]]);
         let insert = (channel_data >> 6) & 0x7F;
