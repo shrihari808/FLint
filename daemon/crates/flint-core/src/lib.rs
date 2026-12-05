@@ -107,6 +107,10 @@ pub struct ChannelInfo {
     /// Short BLAKE3 hash of the channel's saved plugin state (detects "settings changed").
     #[serde(default)]
     pub plugin_state_hash: Option<String>,
+    /// Short hash of an automation clip's points (`None` for other channels, or pushed by an
+    /// older daemon).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_hash: Option<String>,
 }
 
 impl ChannelInfo {
@@ -128,6 +132,16 @@ pub struct MixerInsertInfo {
     /// (empty string when the slot had no state chunk).
     #[serde(default)]
     pub fx_state_hashes: Vec<String>,
+    /// Fader level as FL Studio stores it (`None`: not read, e.g. pushed by an older daemon).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<i32>,
+    /// Pan as FL Studio stores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pan: Option<i32>,
+    /// Short hash of the insert's other mixer settings (EQ, effect slot on/off and mix, stereo
+    /// separation; not routing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mixer_params_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

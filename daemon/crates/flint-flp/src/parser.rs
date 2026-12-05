@@ -31,8 +31,12 @@ const TEXT_INSERT_NAME: u8 = 204;
 
 const DATA_PLUGIN_STATE: u8 = 213;
 const DATA_PATTERN_NOTES: u8 = 224;
+/// Every mixer insert's parameters (fader, pan, EQ, routing, slot mix), 12-byte records.
+const DATA_MIXER_PARAMS: u8 = 225;
 /// `ArrangementID.Playlist` (DATA + 25) in PyFLP - packed playlist clip records.
 const DATA_PLAYLIST_ITEMS: u8 = 233;
+/// An automation clip channel's points and tension.
+const DATA_AUTOMATION: u8 = 234;
 const DATA_INSERT_PARAMS: u8 = 236;
 /// `ArrangementID.Name` (TEXT + 49) in PyFLP.
 const TEXT_ARRANGEMENT_NAME: u8 = 241;
@@ -60,6 +64,7 @@ struct ChannelBuilder {
     wrapped_plugin_name: Option<String>,
     sample_path: Option<String>,
     plugin_state_hash: Option<String>,
+    automation_hash: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -84,6 +89,46 @@ struct MixerInsertBuilder {
     name: String,
     fx_plugins: Vec<String>,
     fx_state_hashes: Vec<String>,
+}
+
+/// One insert's settings from the mixer parameters event.
+#[derive(Debug, Default)]
+struct MixerLevels {
+    volume: Option<i32>,
+    pan: Option<i32>,
+    /// The other parameters (EQ, effect slot on/off and mix, stereo separation), as
+    /// (id, slot, value) bytes in file order.
+    other: Vec<u8>,
+}
+
+/// Mixer parameter ids (the record's 5th byte) FLint reports by name.
+const MIXER_PARAM_VOLUME: u8 = 192;
+const MIXER_PARAM_PAN: u8 = 193;
+
+/// Read the mixer parameters event: records of 4 unknown bytes, a parameter id, 1 unknown
+/// byte, a u16 holding the insert (bits 6..13) and the effect slot (bits 0..5), and an i32
+/// value.
+fn parse_mixer_params(payload: &[u8], out: &mut BTreeMap<u16, MixerLevels>) {
+    for rec in payload.chunks_exact(12) {
+        let id = rec[4];
+        let channel_data = u16::from_le_bytes([rec[6], rec[7]]);
+        let insert = (channel_data >> 6) & 0x7F;
+        let slot = (channel_data & 0x3F) as u8;
+        let value = i32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]);
+        let levels = out.entry(insert).or_default();
+        match id {
+            MIXER_PARAM_VOLUME => levels.volume = Some(value),
+            MIXER_PARAM_PAN => levels.pan = Some(value),
+            // Routing levels (64..=191) are left out: one per possible target, rarely changed
+            // on purpose, and not worth a line in every diff.
+            64..=191 => {}
+            _ => {
+                levels.other.push(id);
+                levels.other.push(slot);
+                levels.other.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -198,6 +243,7 @@ pub fn parse_flp_bytes(bytes: &[u8]) -> Result<ProjectManifest, FlpError> {
     let mut channels: BTreeMap<u16, ChannelBuilder> = BTreeMap::new();
     let mut patterns: BTreeMap<u16, PatternBuilder> = BTreeMap::new();
     let mut mixer_inserts: BTreeMap<u16, MixerInsertBuilder> = BTreeMap::new();
+    let mut mixer_levels: BTreeMap<u16, MixerLevels> = BTreeMap::new();
     let mut sample_set: BTreeSet<String> = BTreeSet::new();
     let mut pending_slot = PendingSlot::default();
     let mut arrangements: BTreeMap<u16, ArrangementBuilder> = BTreeMap::new();
@@ -322,6 +368,14 @@ pub fn parse_flp_bytes(bytes: &[u8]) -> Result<ProjectManifest, FlpError> {
                                     ..Default::default()
                                 })
                                 .name = s;
+                        }
+                    }
+                    DATA_MIXER_PARAMS => parse_mixer_params(payload, &mut mixer_levels),
+                    DATA_AUTOMATION => {
+                        if let ParseContext::Channel(ch_idx) = ctx {
+                            if let Some(ch) = channels.get_mut(&ch_idx) {
+                                ch.automation_hash = Some(short_hash(payload));
+                            }
                         }
                     }
                     DATA_PATTERN_NOTES => {
@@ -516,6 +570,7 @@ pub fn parse_flp_bytes(bytes: &[u8]) -> Result<ProjectManifest, FlpError> {
                 wrapped_plugin_name: c.wrapped_plugin_name,
                 sample_path: c.sample_path,
                 plugin_state_hash: c.plugin_state_hash,
+                automation_hash: c.automation_hash,
             }
         })
         .collect();
@@ -536,7 +591,8 @@ pub fn parse_flp_bytes(bytes: &[u8]) -> Result<ProjectManifest, FlpError> {
 
     manifest.mixer_inserts = mixer_inserts
         .into_values()
-        .filter(|m| !m.fx_plugins.is_empty() || !m.name.is_empty())
+        // Master is always listed: its fader is the project's output level.
+        .filter(|m| !m.fx_plugins.is_empty() || !m.name.is_empty() || m.index == 0)
         .map(|m| {
             let name = if m.name.is_empty() {
                 if m.index == 0 {
@@ -547,11 +603,16 @@ pub fn parse_flp_bytes(bytes: &[u8]) -> Result<ProjectManifest, FlpError> {
             } else {
                 m.name
             };
+            let levels = mixer_levels.remove(&m.index).unwrap_or_default();
+            let has_levels = levels.volume.is_some() || levels.pan.is_some();
             MixerInsertInfo {
                 index: m.index,
                 name,
                 fx_plugins: m.fx_plugins,
                 fx_state_hashes: m.fx_state_hashes,
+                volume: levels.volume,
+                pan: levels.pan,
+                mixer_params_hash: has_levels.then(|| short_hash(&levels.other)),
             }
         })
         .collect();
@@ -825,6 +886,66 @@ fn path_candidate(run: &str) -> Option<String> {
         return None;
     }
     Some(path.to_string())
+}
+
+/// One event of an `.flp`, for comparing two saves event by event (`flint-daemon events`):
+/// finding which event FL Studio changes for an edit the diff does not report yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlpEvent {
+    pub id: u8,
+    /// Channel (WORD 64) the event follows, if any.
+    pub channel: Option<u16>,
+    /// Size of the event's value or payload.
+    pub len: usize,
+    /// Short hash of the value or payload.
+    pub hash: String,
+}
+
+/// Every event of an `.flp` buffer, in file order.
+pub fn list_events(bytes: &[u8]) -> Result<Vec<FlpEvent>, FlpError> {
+    if bytes.len() < 22 || &bytes[0..4] != b"FLhd" {
+        return Err(FlpError::InvalidHeader);
+    }
+    let header_len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let data = 8usize.saturating_add(header_len);
+    if bytes.len() < data.saturating_add(8) || &bytes[data..data + 4] != b"FLdt" {
+        return Err(FlpError::InvalidDataChunk);
+    }
+    let data_len = u32::from_le_bytes([
+        bytes[data + 4],
+        bytes[data + 5],
+        bytes[data + 6],
+        bytes[data + 7],
+    ]) as usize;
+    let mut pos = data + 8;
+    let end = pos.saturating_add(data_len).min(bytes.len());
+    let mut channel = None;
+    let mut out = Vec::new();
+    while pos < end {
+        let id = bytes[pos];
+        pos += 1;
+        let len = match id {
+            0..=63 => 1,
+            64..=127 => 2,
+            128..=191 => 4,
+            _ => read_varint(bytes, &mut pos, end)?,
+        };
+        if pos.saturating_add(len) > end {
+            return Err(FlpError::UnexpectedEof(pos));
+        }
+        let value = &bytes[pos..pos + len];
+        pos += len;
+        if id == WORD_NEW_CHAN {
+            channel = Some(u16::from_le_bytes([value[0], value[1]]));
+        }
+        out.push(FlpEvent {
+            id,
+            channel,
+            len,
+            hash: short_hash(value),
+        });
+    }
+    Ok(out)
 }
 
 fn read_varint(bytes: &[u8], pos: &mut usize, end: usize) -> Result<usize, FlpError> {
@@ -1272,6 +1393,125 @@ mod tests {
             ]
         );
         assert_eq!(parse_flp_bytes(&bytes).unwrap().flint_saved(), Some(true));
+    }
+
+    /// A project whose only mixer insert (Master) has these mixer parameters.
+    fn flp_with_master_params(volume: i32, pan: i32, eq_low: i32, route: i32) -> Vec<u8> {
+        let mut dt = Vec::new();
+        dt.push(TEXT_VERSION);
+        let ver = b"24.2.2.4597\0";
+        push_varint(&mut dt, ver.len());
+        dt.extend_from_slice(ver);
+        dt.push(DATA_INSERT_PARAMS);
+        push_varint(&mut dt, 12);
+        dt.extend_from_slice(&[0u8; 12]);
+        let mut params = Vec::new();
+        for (id, value) in [
+            (MIXER_PARAM_VOLUME, volume),
+            (MIXER_PARAM_PAN, pan),
+            (208, eq_low),
+            (64, route),
+        ] {
+            params.extend_from_slice(&[0u8; 4]);
+            params.push(id);
+            params.push(0);
+            params.extend_from_slice(&(0u16 << 6).to_le_bytes()); // insert 0, slot 0
+            params.extend_from_slice(&value.to_le_bytes());
+        }
+        dt.push(DATA_MIXER_PARAMS);
+        push_varint(&mut dt, params.len());
+        dt.extend_from_slice(&params);
+        let mut out = Vec::new();
+        out.extend_from_slice(b"FLhd");
+        out.extend_from_slice(&6u32.to_le_bytes());
+        out.extend_from_slice(&0i16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&96u16.to_le_bytes());
+        out.extend_from_slice(b"FLdt");
+        out.extend_from_slice(&(dt.len() as u32).to_le_bytes());
+        out.extend_from_slice(&dt);
+        out
+    }
+
+    #[test]
+    fn master_fader_pan_and_eq_changes_are_reported() {
+        let parse =
+            |v, p, eq, route| parse_flp_bytes(&flp_with_master_params(v, p, eq, route)).unwrap();
+        let base = parse(10_000, 0, 0, 12_800);
+        assert_eq!(
+            base.mixer_inserts.len(),
+            1,
+            "Master is listed even without effects"
+        );
+        assert_eq!(base.mixer_inserts[0].volume, Some(10_000));
+        assert_eq!(base.mixer_inserts[0].pan, Some(0));
+
+        let lines = |new: &ProjectManifest| crate::diff_manifests(&base, new).summary_lines;
+        assert_eq!(
+            lines(&parse(8_000, 0, 0, 12_800)),
+            vec!["Mixer Master: volume changed"]
+        );
+        assert_eq!(
+            lines(&parse(10_000, -20, 0, 12_800)),
+            vec!["Mixer Master: pan changed"]
+        );
+        assert_eq!(
+            lines(&parse(10_000, 0, 300, 12_800)),
+            vec!["Mixer Master: EQ, effect on/off or mix changed"]
+        );
+        // Routing levels are not compared, and nothing changed means no lines.
+        assert!(lines(&parse(10_000, 0, 0, 0)).is_empty());
+        assert!(lines(&parse(10_000, 0, 0, 12_800)).is_empty());
+
+        // Versions pushed by older daemons recorded no levels: never a change.
+        let mut old = base.clone();
+        old.mixer_inserts[0].volume = None;
+        old.mixer_inserts[0].pan = None;
+        old.mixer_inserts[0].mixer_params_hash = None;
+        assert!(crate::diff_manifests(&old, &parse(8_000, 30, 300, 0))
+            .summary_lines
+            .is_empty());
+    }
+
+    #[test]
+    fn automation_clip_edits_are_reported_and_events_listed() {
+        let clip = |points: &[u8]| {
+            let mut dt = Vec::new();
+            dt.push(TEXT_VERSION);
+            let ver = b"24.2.2.4597\0";
+            push_varint(&mut dt, ver.len());
+            dt.extend_from_slice(ver);
+            dt.push(WORD_NEW_CHAN);
+            dt.extend_from_slice(&0u16.to_le_bytes());
+            push_utf16_event(&mut dt, TEXT_DISPLAY_NAME, "Filter sweep");
+            dt.push(DATA_AUTOMATION);
+            push_varint(&mut dt, points.len());
+            dt.extend_from_slice(points);
+            let mut out = Vec::new();
+            out.extend_from_slice(b"FLhd");
+            out.extend_from_slice(&6u32.to_le_bytes());
+            out.extend_from_slice(&0i16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&96u16.to_le_bytes());
+            out.extend_from_slice(b"FLdt");
+            out.extend_from_slice(&(dt.len() as u32).to_le_bytes());
+            out.extend_from_slice(&dt);
+            out
+        };
+        let (a, b) = (clip(&[1, 2, 3, 4]), clip(&[1, 2, 9, 4]));
+        let diff =
+            crate::diff_manifests(&parse_flp_bytes(&a).unwrap(), &parse_flp_bytes(&b).unwrap());
+        assert_eq!(
+            diff.summary_lines,
+            vec!["Automation clip 'Filter sweep': points edited"]
+        );
+
+        let events = list_events(&b).unwrap();
+        let auto = events.iter().find(|e| e.id == DATA_AUTOMATION).unwrap();
+        assert_eq!((auto.channel, auto.len), (Some(0), 4));
+        let before = list_events(&a).unwrap();
+        assert_eq!(before.len(), events.len());
+        assert_ne!(before.last().unwrap().hash, auto.hash);
     }
 
     #[test]

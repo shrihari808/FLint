@@ -252,6 +252,12 @@ fn diff_channels(old: &[ChannelInfo], new: &[ChannelInfo], diff: &mut MusicalDif
                             new_ch.name
                         ));
                     }
+                    if let (Some(a), Some(b)) = (&old_ch.automation_hash, &new_ch.automation_hash) {
+                        if a != b {
+                            diff.summary_lines
+                                .push(format!("Automation clip '{}': points edited", new_ch.name));
+                        }
+                    }
                     // Same plugin, different saved state => knobs/preset changed.
                     if let (Some(a), Some(b)) =
                         (&old_ch.plugin_state_hash, &new_ch.plugin_state_hash)
@@ -281,6 +287,31 @@ fn diff_channels(old: &[ChannelInfo], new: &[ChannelInfo], diff: &mut MusicalDif
     }
 }
 
+/// Fader, pan and the other mixer settings of one insert. Only values both versions recorded
+/// count (versions pushed by older daemons have none).
+fn diff_mixer_levels(
+    old: &MixerInsertInfo,
+    new: &MixerInsertInfo,
+    label: &str,
+    diff: &mut MusicalDiff,
+) {
+    let changed = |a: Option<i32>, b: Option<i32>| matches!((a, b), (Some(a), Some(b)) if a != b);
+    if changed(old.volume, new.volume) {
+        diff.summary_lines
+            .push(format!("Mixer {label}: volume changed"));
+    }
+    if changed(old.pan, new.pan) {
+        diff.summary_lines
+            .push(format!("Mixer {label}: pan changed"));
+    }
+    if let (Some(a), Some(b)) = (&old.mixer_params_hash, &new.mixer_params_hash) {
+        if a != b {
+            diff.summary_lines
+                .push(format!("Mixer {label}: EQ, effect on/off or mix changed"));
+        }
+    }
+}
+
 fn diff_mixer(old: &[MixerInsertInfo], new: &[MixerInsertInfo], diff: &mut MusicalDiff) {
     let old_map: BTreeMap<u16, &MixerInsertInfo> = old.iter().map(|m| (m.index, m)).collect();
     let new_map: BTreeMap<u16, &MixerInsertInfo> = new.iter().map(|m| (m.index, m)).collect();
@@ -301,6 +332,10 @@ fn diff_mixer(old: &[MixerInsertInfo], new: &[MixerInsertInfo], diff: &mut Music
                     format!("Insert {idx}")
                 }
             });
+
+        if let (Some(o), Some(n)) = (old_ins, new_ins) {
+            diff_mixer_levels(o, n, &track_label, diff);
+        }
 
         let old_fx = old_ins.map(|m| m.fx_plugins.as_slice()).unwrap_or(&[]);
         let new_fx = new_ins.map(|m| m.fx_plugins.as_slice()).unwrap_or(&[]);
@@ -661,6 +696,7 @@ mod tests {
                 name: "Vox".into(),
                 fx_plugins: vec!["Fruity Limiter".into()],
                 fx_state_hashes: vec!["1111".into()],
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -671,6 +707,7 @@ mod tests {
                 name: "Vox".into(),
                 fx_plugins: vec!["Fruity Limiter".into()],
                 fx_state_hashes: vec!["2222".into()],
+                ..Default::default()
             }],
             ..Default::default()
         };

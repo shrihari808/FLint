@@ -47,6 +47,14 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// List the raw .flp events that differ between two saves of a project (to find which
+    /// event an edit changes when `diff` does not report it)
+    Events {
+        /// Older save (.flp)
+        old: PathBuf,
+        /// Newer save (.flp)
+        new: PathBuf,
+    },
     /// Scan installed VST3/VST2/CLAP plugins on this machine
     ScanPlugins {
         /// Additional plugin directories to scan
@@ -260,6 +268,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Some(Commands::Inspect { path, json }) => cmd_inspect(path, json),
         Some(Commands::Diff { old, new, json }) => cmd_diff(old, new, json),
+        Some(Commands::Events { old, new }) => cmd_events(old, new),
         Some(Commands::ScanPlugins { extra_dirs, json }) => cmd_scan_plugins(extra_dirs, json),
         Some(Commands::Check {
             path,
@@ -287,7 +296,7 @@ async fn main() -> Result<()> {
         }) => cmd_seeder(data_dir, add_tickets, allow_write, prefetch_interval_secs).await,
         None => {
             println!(
-                "flint-daemon {}: run with --help for commands (inspect, diff, scan-plugins, check, profile, session, serve, logs, autostart, seeder).",
+                "flint-daemon {}: run with --help for commands (inspect, diff, events, scan-plugins, check, profile, session, serve, logs, autostart, seeder).",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(())
@@ -802,6 +811,50 @@ fn describe(autostart: &Autostart) -> String {
         lifecycle::AutostartTarget::LaunchAgent { plist, .. } => plist.display().to_string(),
         lifecycle::AutostartTarget::XdgDesktop { file } => file.display().to_string(),
     }
+}
+
+fn cmd_events(old: PathBuf, new: PathBuf) -> Result<()> {
+    let read = |p: &PathBuf| -> Result<Vec<flint_flp::FlpEvent>> {
+        let bytes = std::fs::read(p).with_context(|| format!("cannot read {}", p.display()))?;
+        flint_flp::list_events(&bytes).with_context(|| format!("cannot parse {}", p.display()))
+    };
+    let (a, b) = (read(&old)?, read(&new)?);
+    // Events present a different number of times in each file (same id, channel and content).
+    let mut counts: std::collections::BTreeMap<(u8, Option<u16>, String, usize), i64> =
+        std::collections::BTreeMap::new();
+    for e in &a {
+        *counts
+            .entry((e.id, e.channel, e.hash.clone(), e.len))
+            .or_default() -= 1;
+    }
+    for e in &b {
+        *counts
+            .entry((e.id, e.channel, e.hash.clone(), e.len))
+            .or_default() += 1;
+    }
+    println!(
+        "{} events in {}, {} in {}",
+        a.len(),
+        old.display(),
+        b.len(),
+        new.display()
+    );
+    let mut any = false;
+    for ((id, channel, hash, len), n) in counts {
+        if n == 0 {
+            continue;
+        }
+        any = true;
+        let side = if n < 0 { "only in old" } else { "only in new" };
+        let ch = channel
+            .map(|c| format!(" channel {}", c + 1))
+            .unwrap_or_default();
+        println!("  {side}: event {id}{ch}, {len} bytes, {hash}");
+    }
+    if !any {
+        println!("  no differences");
+    }
+    Ok(())
 }
 
 fn cmd_inspect(path: PathBuf, json: bool) -> Result<()> {
