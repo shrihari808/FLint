@@ -32,6 +32,9 @@ const PREFIX_CRATE: &[u8] = b"crate/";
 /// New code no longer writes these (see `ingest_file`), but still reads them for reporting.
 const PREFIX_LEGACY_BLOBS: &[u8] = b"blobs/";
 
+/// Largest record content `repair_session` fetches: FLint's records are small JSON documents.
+const MAX_RECORD_BYTES: u64 = 1024 * 1024;
+
 /// Name of the hidden folder FLint keeps inside project / pulled folders.
 pub const WORKSPACE_DIR: &str = ".flint";
 
@@ -1265,6 +1268,65 @@ impl SyncNode {
         Ok(count)
     }
 
+    /// Node ids of the session's known collaborators (never this node).
+    pub async fn collaborators(&self, session_id: &str) -> Vec<String> {
+        self.providers_for(session_id, None)
+            .await
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect()
+    }
+
+    /// Bring a running session back in step with its collaborators. iroh-docs announces each
+    /// new record once, to the peers connected at that moment, and fetches a record's content
+    /// once: a record announced while a connection was failing, or whose content download
+    /// failed, otherwise stays missing until the next restart (testing log #5, #6, #10).
+    /// This syncs with every known collaborator again and downloads the content of records
+    /// that arrived without it. Returns how many contents were fetched.
+    pub async fn repair_session(
+        &self,
+        session_id: &str,
+        timeout: Duration,
+    ) -> Result<usize, SyncError> {
+        let doc = self.open_session_doc(session_id).await?;
+        let peers = self.providers_for(session_id, None).await;
+        if peers.is_empty() {
+            return Ok(0);
+        }
+        doc.start_sync(peers.iter().copied().map(EndpointAddr::from).collect())
+            .await
+            .context("failed to sync the session again")?;
+
+        let entries = doc.get_many(Query::all()).await?;
+        tokio::pin!(entries);
+        let mut missing: Vec<Hash> = Vec::new();
+        while let Some(Ok(entry)) = entries.next().await {
+            // Only FLint's own small records: never the files of very old sessions, whose
+            // `blobs/` records carried whole samples.
+            if entry.key().starts_with(PREFIX_LEGACY_BLOBS)
+                || entry.content_len() > MAX_RECORD_BYTES
+            {
+                continue;
+            }
+            let hash = entry.content_hash();
+            if !missing.contains(&hash) && !self.blobs.blobs().has(hash).await.unwrap_or(false) {
+                missing.push(hash);
+            }
+        }
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        let request = self.downloader.download(missing.clone(), peers);
+        let _ = tokio::time::timeout(timeout, request).await;
+        let mut fetched = 0usize;
+        for hash in missing {
+            if self.blobs.blobs().has(hash).await.unwrap_or(false) {
+                fetched += 1;
+            }
+        }
+        Ok(fetched)
+    }
+
     /// Wait until the session's metadata has synced from a peer (or `timeout` elapses).
     pub async fn wait_for_sync_ready(
         &self,
@@ -1401,6 +1463,21 @@ impl SyncNode {
             }
         }
         if let Ok(doc) = self.open_session_doc(session_id).await {
+            // A collaborator whose profile record arrived without its content is still a
+            // collaborator: its key names the node.
+            if let Ok(entries) = doc.get_many(Query::key_prefix(PREFIX_PEERS)).await {
+                tokio::pin!(entries);
+                while let Some(Ok(entry)) = entries.next().await {
+                    let node = std::str::from_utf8(entry.key())
+                        .ok()
+                        .and_then(|k| k.strip_prefix("peers/"))
+                        .and_then(|k| k.strip_suffix("/env"))
+                        .and_then(|k| EndpointId::from_str(k).ok());
+                    if let Some(id) = node {
+                        push(id, &mut out);
+                    }
+                }
+            }
             if let Ok(Some(peers)) = doc.get_sync_peers().await {
                 for bytes in peers {
                     if let Ok(id) = EndpointId::from_bytes(&bytes) {

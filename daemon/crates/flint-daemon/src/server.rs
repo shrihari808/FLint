@@ -96,6 +96,9 @@ pub struct ServerConfig {
     /// How often bound projects whose folder could not be watched (a missing drive, a folder
     /// renamed back) are tried again.
     pub watch_retry: Duration,
+    /// How often every session syncs with its collaborators again and fetches records whose
+    /// content never arrived (see `SyncNode::repair_session`).
+    pub session_repair: Duration,
 }
 
 impl ServerConfig {
@@ -112,6 +115,7 @@ impl ServerConfig {
             watch_debounce: Duration::from_millis(500),
             heartbeat_interval: Duration::from_secs(10),
             watch_retry: Duration::from_secs(30),
+            session_repair: Duration::from_secs(120),
         }
         .with_default_log_dir()
     }
@@ -257,6 +261,9 @@ pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
         let st = state.clone();
         let every = config.heartbeat_interval;
         spawn_task(&state, async move { heartbeat(st, every).await });
+        let st = state.clone();
+        let every = config.session_repair;
+        spawn_task(&state, async move { repair_sessions(st, every).await });
         let st = state.clone();
         let transfers = state.node.subscribe_transfers();
         spawn_task(
@@ -2150,6 +2157,7 @@ async fn heartbeat(state: Arc<AppState>, every: Duration) {
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
+        mark_connected_collaborators_online(&state).await;
         let online: Vec<(String, String)> = state
             .presence
             .lock()
@@ -2181,6 +2189,64 @@ async fn heartbeat(state: Arc<AppState>, every: Duration) {
                     tracing::info!("{node_id} stopped responding in {sid}; shown offline");
                     state.emit_presence(&sid, &node_id, false).await;
                 }
+            }
+        }
+    }
+}
+
+/// Presence came only from "neighbor up" events, which iroh sends once: a node that joined a
+/// session after its collaborator was already connected never saw them online (testing log
+/// #6). Every heartbeat, a known collaborator this node is connected to counts as online.
+async fn mark_connected_collaborators_online(state: &Arc<AppState>) {
+    let sessions: Vec<String> = state.watched.lock().unwrap().iter().cloned().collect();
+    for sid in sessions {
+        for node_id in state.node.collaborators(&sid).await {
+            let known = state
+                .presence
+                .lock()
+                .unwrap()
+                .get(&sid)
+                .is_some_and(|set| set.contains(&node_id));
+            if known || !state.node.is_peer_connected(&node_id).await {
+                continue;
+            }
+            let added = state
+                .presence
+                .lock()
+                .unwrap()
+                .entry(sid.clone())
+                .or_default()
+                .insert(node_id.clone());
+            if added {
+                tracing::info!("{node_id} is connected in {sid}; shown online");
+                state.emit_presence(&sid, &node_id, true).await;
+            }
+        }
+    }
+}
+
+/// Every `every`, sync each session with its collaborators again and fetch records whose
+/// content never arrived (testing log #5: one version stayed missing on one computer while
+/// later ones arrived). Also covers a start without network: the first sync failed then.
+async fn repair_sessions(state: Arc<AppState>, every: Duration) {
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        let sessions: Vec<String> = state.watched.lock().unwrap().iter().cloned().collect();
+        for sid in sessions {
+            match state
+                .node
+                .repair_session(&sid, Duration::from_secs(20))
+                .await
+            {
+                Ok(0) => {}
+                Ok(n) => {
+                    tracing::info!("{sid}: fetched {n} record(s) that had not arrived");
+                    // Their events were never sent: have the plugin re-read the session.
+                    state.emit(DaemonEvent::SessionsChanged);
+                }
+                Err(err) => tracing::info!("{sid}: could not sync again: {err}"),
             }
         }
     }

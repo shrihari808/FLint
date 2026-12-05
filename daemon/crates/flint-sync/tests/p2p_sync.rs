@@ -477,3 +477,74 @@ async fn zip_keeps_folder_structure() {
     node.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Testing log #5: a version announced while the other node was not listening (here: B left
+/// the live sync) never arrived, while later ones could. `repair_session` syncs again.
+#[tokio::test(flavor = "multi_thread")]
+async fn repair_session_fetches_versions_that_were_missed() {
+    let base = std::env::temp_dir().join(format!("flint_repair_test_{}", ulid::Ulid::new()));
+    let proj_a = base.join("project_a");
+    std::fs::create_dir_all(&proj_a).unwrap();
+    let flp_a = proj_a.join("track.flp");
+    std::fs::write(&flp_a, build_test_flp(124_000, &[])).unwrap();
+
+    let node_a = start(&base.join("peer_a"), NetworkMode::LocalOnly).await;
+    let node_b = start(&base.join("peer_b"), NetworkMode::LocalOnly).await;
+    node_a.add_peer_addr(node_b.endpoint_addr());
+    node_b.add_peer_addr(node_a.endpoint_addr());
+
+    let created = node_a
+        .create_session("Collab", "Shri")
+        .await
+        .expect("create");
+    let sid = created.session_id.clone();
+    node_a
+        .publish_peer_env(
+            &sid,
+            &PeerEnvironment {
+                node_id: node_a.node_id(),
+                display_name: "Shri".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    node_a
+        .push_project(&sid, &flp_a, push_opts("v1", "Shri"))
+        .await
+        .expect("push v1");
+    node_b.join_session(&created.invite_ticket).await.unwrap();
+    assert!(wait_until!(
+        30,
+        node_b.list_snapshots(&sid).await.unwrap_or_default().len() == 1
+    ));
+    assert_eq!(node_b.collaborators(&sid).await, vec![node_a.node_id()]);
+
+    // B stops listening; A pushes v2, which B never hears about.
+    let ns = iroh_docs::NamespaceId::from_str(&sid).unwrap();
+    let doc_b = node_b.docs().open(ns).await.unwrap().expect("doc");
+    doc_b.leave().await.unwrap();
+    std::fs::write(&flp_a, build_test_flp(128_000, &[])).unwrap();
+    node_a
+        .push_project(&sid, &flp_a, push_opts("v2", "Shri"))
+        .await
+        .expect("push v2");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(node_b.list_snapshots(&sid).await.unwrap().len(), 1);
+
+    node_b
+        .repair_session(&sid, Duration::from_secs(10))
+        .await
+        .expect("repair");
+    assert!(
+        wait_until!(
+            30,
+            node_b.list_snapshots(&sid).await.unwrap_or_default().len() == 2
+        ),
+        "v2 arrived after the repair"
+    );
+
+    node_a.shutdown().await.unwrap();
+    node_b.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&base);
+}
