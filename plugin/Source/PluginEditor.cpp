@@ -2018,18 +2018,37 @@ void FLintAudioProcessorEditor::updateBanners()
 
     if (const auto copy = audioProcessor.getDetectedCopy(); copy.isNotEmpty())
     {
-        const auto copyName = juce::File (copy).getFileName();
-        copyBanner.show ("This project was saved as " + copyName + ". Use " + copyName
-                             + " from now on, so Push and Pull work with the new file?",
+        const juce::File copyFile (copy), boundFile (binding->flpPath);
+        const auto copyName = copyFile.getFileName();
+        juce::String msg, keepLabel = "Keep " + fileName;
+        if (copyFile.getParentDirectory() == boundFile.getParentDirectory())
+        {
+            msg << "This project was saved as " << copyName << ". Use " << copyName
+                << " from now on, so Push and Pull work with the new file?";
+        }
+        else
+        {
+            // Two copies of the project, often with the same name: one FLint pulled, one in
+            // your own folder. Name the folders, and the file only when the names differ.
+            const auto copyDir  = copyFile.getParentDirectory().getFileName();
+            const auto boundDir = boundFile.getParentDirectory().getFileName();
+            const auto sameName = copyName.equalsIgnoreCase (fileName);
+            msg << "You saved " << copyName << " in '" << copyDir << "', but FLint is linked to "
+                << (sameName ? juce::String ("the copy") : fileName) << " in '" << boundDir
+                << "': Push uploads that file and your saves here do not show as changes."
+                << " Use the file in '" << copyDir << "' from now on?";
+            keepLabel = "Keep '" + boundDir + "'";
+        }
+        copyBanner.show (msg,
                          palette::branchCyan,
-                         "Use the copy", [this, copy]
+                         "Use this file", [this, copy]
                          {
                              audioProcessor.updateBoundFlpPath (copy);
                              flpPathEditor.setText (copy, false);
                              audioProcessor.clearDetectedCopy();
                              refreshSessionState();
                          },
-                         "Keep " + fileName, [this] { audioProcessor.clearDetectedCopy(); });
+                         keepLabel, [this] { audioProcessor.clearDetectedCopy(); });
     }
 
     // Newer versions are offered, never downloaded by themselves.

@@ -1893,6 +1893,15 @@ fn check_for_copy(state: &AppState, path: &FsPath) {
     {
         return; // bound in the meantime (e.g. a first checkout)
     }
+    report_flint_linked_elsewhere(state, path);
+}
+
+/// `path` was saved. Every FLint saved in it whose binding points at another file, and that
+/// file is older, means the user works in `path` while FLint follows the other file (a Save As
+/// copy, or two copies of a project: one pulled by FLint, one in the user's own folder). Push
+/// would upload the other file and its saves would not show as unpushed changes: tell the
+/// plugin, once per pair, so it can offer to switch to `path`.
+fn report_flint_linked_elsewhere(state: &AppState, path: &FsPath) {
     let Ok(bytes) = std::fs::read(path) else {
         return;
     };
@@ -1904,6 +1913,9 @@ fn check_for_copy(state: &AppState, path: &FsPath) {
         let Some(binding) = state.bindings.get(&instance.binding_id) else {
             continue;
         };
+        if crate::watcher::same_file(&binding.flp_path, path) {
+            continue; // FLint follows this very file
+        }
         let bound_time = file_stamp(&binding.flp_path).1;
         let newer = match (copy_time, bound_time) {
             (Some(copy), Some(bound)) => copy >= bound,
@@ -2007,7 +2019,11 @@ async fn on_flp_saved(state: &AppState, binding_id: &str) {
         ),
         None => tracing::info!("saved: {flp_path} (binding {binding_id})"),
     }
+    let saved_path = status.binding.flp_path.clone();
     emit_project_status(state, status);
+    // A real save (FLint's own writes stop at the stamp check above): is the FLint open in it
+    // following another copy of the project?
+    report_flint_linked_elsewhere(state, &saved_path);
     if let Some((pending, restore_backup_id)) = overwritten {
         state.emit(DaemonEvent::PullOverwritten {
             session_id,

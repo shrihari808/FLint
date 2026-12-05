@@ -132,6 +132,15 @@ impl ProjectWatcher {
     }
 }
 
+/// Whether two paths name the same file, however they are spelled. A path whose folder does
+/// not exist only matches itself.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    match (normalize(a), normalize(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => a == b,
+    }
+}
+
 /// The folder holding `file`, resolved (symlinks, `..`): `/var/...` and `/private/var/...` on
 /// macOS, or `C:\x\..\y` and `C:\y`, must compare equal.
 fn canonical_dir(file: &Path) -> Option<PathBuf> {

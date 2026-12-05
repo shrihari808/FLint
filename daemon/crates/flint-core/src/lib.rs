@@ -367,9 +367,10 @@ pub enum DaemonEvent {
         restore_backup_id: Option<String>,
         flp_path: String,
     },
-    /// A `.flp` that is not bound was saved next to a bound project and has that project's
-    /// FLint saved in it (Save As, or a copy). Push still uploads the bound file, so the plugin
-    /// offers to switch the binding to the copy.
+    /// A `.flp` in a watched folder was saved with a FLint in it whose binding points at another,
+    /// older file: a Save As copy next to the project, or another copy of the project elsewhere
+    /// (one FLint pulled, one in the user's own folder). Push still uploads the bound file and
+    /// saves of the copy are not unpushed changes, so the plugin offers to switch to the copy.
     ProjectCopyDetected {
         session_id: String,
         binding_id: String,

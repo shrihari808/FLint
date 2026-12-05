@@ -1563,3 +1563,104 @@ async fn saving_over_two_pulls_without_reload_is_caught() {
     server.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Testing log #4 (macOS): two copies of one project, one pulled by FLint and one in the
+/// user's own folder, both bound. The FLint open in FL Studio follows the pulled copy while
+/// the user saves the other one: saves of it say so, once, and saves of the followed copy
+/// itself never do.
+#[tokio::test(flavor = "multi_thread")]
+async fn saving_another_copy_of_the_project_is_reported() {
+    let base = temp_base("two_copies");
+    let pulled_dir = base.join("FLint").join("techno some");
+    let own_dir = base.join("Projects").join("flint_test");
+    std::fs::create_dir_all(&pulled_dir).unwrap();
+    std::fs::create_dir_all(&own_dir).unwrap();
+    let pulled = pulled_dir.join("first melodic techno.flp");
+    let own = own_dir.join("first melodic techno.flp");
+    let open_flint = "abcdabcdabcdabcdabcdabcdabcdabcd";
+    let other_flint = "12341234123412341234123412341234";
+    std::fs::write(
+        &pulled,
+        with_flint_state(build_test_flp(124_000, &[]), open_flint),
+    )
+    .unwrap();
+    std::fs::write(
+        &own,
+        with_flint_state(build_test_flp(124_000, &[]), other_flint),
+    )
+    .unwrap();
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut config = ServerConfig::new(base.join("daemon"));
+    config.port = Some(0);
+    config.network = NetworkMode::LocalOnly;
+    config.write_info_file = false;
+    config.scan_plugins = false;
+    config.watch_debounce = Duration::from_millis(200);
+    let server = server::start(config).await.expect("start server");
+    let client = Client::new(&server);
+    let mut events = client.events().await;
+    let (_, created) = client
+        .post("/sessions", json!({"name": "techno some"}))
+        .await;
+    let sid = created["session_id"].as_str().unwrap().to_string();
+    for (id, flp) in [(open_flint, &pulled), (other_flint, &own)] {
+        let (status, _) = client
+            .send(
+                reqwest::Method::PUT,
+                &format!("/bindings/{id}"),
+                json!({"session_id": sid, "flp_path": flp}),
+            )
+            .await;
+        assert_eq!(status, 200);
+    }
+    push_and_wait(&client, &sid, &pulled, "v1").await;
+
+    // Saving the followed copy is an ordinary save.
+    std::fs::write(
+        &pulled,
+        with_flint_state(build_test_flp(126_000, &[]), open_flint),
+    )
+    .unwrap();
+    wait_event(&mut events, 15, "the ordinary save", |e| {
+        e["type"] == "flp_modified_on_disk" && e["diff_summary"].to_string().contains("126")
+    })
+    .await;
+    expect_no_event(
+        &mut events,
+        1000,
+        "a copy report for the followed file",
+        |e| e["type"] == "project_copy_detected",
+    )
+    .await;
+
+    // FL Studio has the user's own copy open, with the FLint that follows the pulled copy.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    std::fs::write(
+        &own,
+        with_flint_state(build_test_flp(130_000, &[]), open_flint),
+    )
+    .unwrap();
+    let found = wait_event(&mut events, 15, "project_copy_detected", |e| {
+        e["type"] == "project_copy_detected"
+    })
+    .await;
+    assert_eq!(found["binding_id"], open_flint);
+    assert_eq!(found["session_id"], sid.as_str());
+    assert_eq!(found["bound_flp"], json!(pulled));
+    assert_eq!(found["copy_flp"], json!(own));
+
+    // Once per copy.
+    std::fs::write(
+        &own,
+        with_flint_state(build_test_flp(132_000, &[]), open_flint),
+    )
+    .unwrap();
+    expect_no_event(&mut events, 1500, "a second copy report", |e| {
+        e["type"] == "project_copy_detected"
+    })
+    .await;
+
+    server.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&base);
+}
