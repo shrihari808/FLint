@@ -178,6 +178,9 @@ private:
     // -------------------------------------------------------------------------
     FLintAudioProcessor& audioProcessor;
     flint::FLintLookAndFeel lookAndFeel;
+    // JUCE shows no tooltips without one of these (testing log #1). Declared after the look
+    // and feel so it is destroyed first.
+    juce::TooltipWindow tooltipWindow { this, 700 };
     juce::Component::SafePointer<FLintAudioProcessorEditor> safeThis { this };
 
     flint::DaemonClient::ConnectionState connState = flint::DaemonClient::ConnectionState::Disconnected;

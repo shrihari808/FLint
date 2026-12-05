@@ -294,6 +294,28 @@ void askChoice (juce::Component* parent, const juce::String& title, const juce::
     }
     window->enterModalState (true, juce::ModalCallbackFunction::create (std::move (onResult)), true);
 }
+
+/** Open a project in FL Studio. On macOS this is the FL Studio running FLint, not the app
+    macOS opens .flp files with: with two versions installed (say FL Studio 2024 and 2026), the
+    default one would open a second FL Studio and the project would not be reloaded where the
+    user works. On Windows FL Studio takes the file in its current window. */
+bool openInFlStudio (const juce::File& flp)
+{
+   #if JUCE_MAC
+    auto app = juce::File::getSpecialLocation (juce::File::hostApplicationPath);
+    while (app != app.getParentDirectory() && ! app.hasFileExtension ("app"))
+        app = app.getParentDirectory();
+    if (app.hasFileExtension ("app") && app.isDirectory())
+    {
+        juce::ChildProcess launcher;
+        // `open` hands the file to the app and returns at once; ChildProcess does not kill it.
+        if (launcher.start (juce::StringArray { "/usr/bin/open", "-a", app.getFullPathName(),
+                                            flp.getFullPathName() }, 0))
+            return true;
+    }
+   #endif
+    return flp.startAsProcess();
+}
 } // namespace
 
 FLintAudioProcessorEditor::ActionBanner::ActionBanner()
@@ -452,7 +474,7 @@ FLintAudioProcessorEditor::FLintAudioProcessorEditor (FLintAudioProcessor& p)
     openInFlBtn.onClick = [this]()
     {
         if (lastPulledFlpPath.isNotEmpty())
-            juce::File (lastPulledFlpPath).startAsProcess();
+            openInFlStudio (juce::File (lastPulledFlpPath));
     };
     addChildComponent (openInFlBtn);
 
@@ -1682,7 +1704,7 @@ void FLintAudioProcessorEditor::handleReloadNow()
         return;
     }
     // FL Studio opens the file in its current window (asking first whether to save the open project).
-    if (! flp.startAsProcess())
+    if (! openInFlStudio (flp))
         setToast ("Could not open the project. Open it from FL Studio's File menu.", palette::warning);
 }
 
