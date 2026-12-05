@@ -1115,11 +1115,8 @@ async fn session_state(
     // what it has installed now; then every collaborator.
     let compatibility = match snapshots.last() {
         Some(latest) => {
-            let mine = crate::local_peer_env(
-                me.clone(),
-                &state.author(),
-                state.installed_plugins.clone(),
-            );
+            let mine =
+                crate::local_peer_env(me.clone(), &state.author(), state.installed_plugins.clone());
             let mut own = flint_vst_scan::check_compatibility(&latest.manifest, &mine);
             own.peer_display_name = format!("{} (You)", own.peer_display_name);
             std::iter::once(own)
