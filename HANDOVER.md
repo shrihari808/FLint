@@ -1,6 +1,6 @@
 # FLint - Context Handover
 
-*Written 2026-12-01; updated 2026-12-04: **`v0.3.0-beta.1`** (https://github.com/shrihari808/FLint/releases/tag/v0.3.0-beta.1) was tested on Windows and macOS (results: [`testing/v0.3.0-beta.1/TESTING_LOG.md`](testing/v0.3.0-beta.1/TESTING_LOG.md)); its backlog #1 to #7 shipped in **`v0.3.0-beta.2`** (published 2026-12-03, https://github.com/shrihari808/FLint/releases/tag/v0.3.0-beta.2). **`0.3.0-beta.3`** (Git-style working copy and Pull, backlog #8, plus the items deferred from beta.2) is on branch `beta.3`, not yet released. Read this first, then [`FLint_Dev_Checklist.md`](FLint_Dev_Checklist.md) (what's done / left) and [`ARCHITECTURE.md`](ARCHITECTURE.md) (design, API contract in §5.4).*
+*Written 2026-12-01; updated 2026-12-05: **`v0.3.0-beta.1`** (https://github.com/shrihari808/FLint/releases/tag/v0.3.0-beta.1) was tested on Windows and macOS (results: [`testing/v0.3.0-beta.1/TESTING_LOG.md`](testing/v0.3.0-beta.1/TESTING_LOG.md)); its backlog #1 to #7 shipped in **`v0.3.0-beta.2`** (published 2026-12-03, https://github.com/shrihari808/FLint/releases/tag/v0.3.0-beta.2). **`v0.3.0-beta.3`** (Git-style working copy and Pull, published 2026-12-04) was tested on Windows and macOS (results: [`testing/v0.3.0-beta.3/TESTING_LOG.md`](testing/v0.3.0-beta.3/TESTING_LOG.md)); its backlog #1 to #13 is fixed in **`0.3.0-beta.4`** on branch `beta.4`, not yet released. Read this first, then [`FLint_Dev_Checklist.md`](FLint_Dev_Checklist.md) (what's done / left) and [`ARCHITECTURE.md`](ARCHITECTURE.md) (design, API contract in §5.4).*
 
 ## 1. What FLint is
 
@@ -21,13 +21,13 @@ Platforms: **Windows and macOS (Apple Silicon + Intel) are both V1.0 targets**, 
 | M4 plugin MVP | Done in code; beta.1 ran in FL Studio on Windows and macOS (setup, create/join, push/pull worked; bugs fixed in beta.2). beta.3 replaces folder-per-pull with a working copy (Pull updates the bound project in place). Compatibility tab and multi-instance not yet checked (4.5) |
 | M5 audio previews | Done in code, builds in CI; **not yet tested in FL Studio** (5.3) |
 | M6/M7 comments, stem crate | V1.1, not started |
-| M8/M9 real-world testing, installers, releases | `v0.3.0-beta.1` published and installed by two testers (Windows + macOS). Its Windows installer put the VST3 where FL Studio never looks, and the macOS zip shipped a stale `flintd`; both fixed in `v0.3.0-beta.2` (published) along with the rest of the backlog. The Git-style Pull redesign (backlog #8) is done on `beta.3` |
+| M8/M9 real-world testing, installers, releases | `v0.3.0-beta.1` published and installed by two testers (Windows + macOS). Its Windows installer put the VST3 where FL Studio never looks, and the macOS zip shipped a stale `flintd`; both fixed in `v0.3.0-beta.2` (published) along with the rest of the backlog. The Git-style Pull redesign (backlog #8) shipped in `v0.3.0-beta.3`; its test found 13 issues, fixed on `beta.4` |
 
 **Releases:** develop on the work laptop, verify with CI, then: push a `release/v<version>` branch for a **dry run** of `release.yml` (builds every download as workflow artifacts, publishes nothing) → fast-forward `main` → push tag `v<version>` (publishes a public GitHub pre-release; ask the owner first). The owner installs the published beta at home and tests with a friend on macOS. To bump the version: `VERSION`, `daemon/Cargo.toml` **and** `daemon/Cargo.lock` (`cargo update -w`, or edit the five `flint-*` entries; CI builds with `--locked` and fails otherwise). The `release-prep` and `release/v0.3.0-beta.1` branches are leftovers from the first release and can be deleted.
 
 CI (`.github/workflows/ci.yml`, runs on every branch push; a new push to the same branch cancels the running one): lint (`scripts/check_text.py`, rustfmt, clippy, version match), daemon tests on `ubuntu-latest`, `windows-latest`, `macos-latest`, `macos-15-intel`; plugin build on Windows and macOS with `auval` on the AU.
 
-**Most important next step:** release `v0.3.0-beta.3` (after the owner approves) and have both testers go through [`testing/v0.3.0-beta.3/TESTING_LOG.md`](testing/v0.3.0-beta.3/TESTING_LOG.md): the working-copy Pull (reload in the same FL window, the unpushed-changes dialog, undone pulls, backups, Join without auto-download, Save As copies), then whatever of [`testing/v0.3.0-beta.2/TESTING_LOG.md`](testing/v0.3.0-beta.2/TESTING_LOG.md) is still open.
+**Most important next step:** release `v0.3.0-beta.4` (after the owner approves) and have both testers go through [`testing/v0.3.0-beta.4/TESTING_LOG.md`](testing/v0.3.0-beta.4/TESTING_LOG.md): a clean start (same FL Studio version, one copy of the project), a retest of the beta.3 backlog, the full feature pass and the open beta.2 items. Several fixes (#2 automation, #9 FLint window, #11 mixer) are unit-tested on synthetic files only: if one still misses, `flint-daemon events old.flp new.flp` on a before/after pair shows which FLP events changed.
 
 ## 3. Repository map
 
@@ -114,8 +114,8 @@ Run the daemon: `flint-daemon --data-dir <tmp> serve --local-only --port 0` (dat
 
 ## 7. Next steps (in order)
 
-0. ~~Ship the betas~~ - `v0.3.0-beta.1` (2026-12-01) and `v0.3.0-beta.2` (2026-12-03) are published. **beta.3** (working copy and Pull, plus the deferred items: Save As copies, watcher retry, a second HTTP lane in the plugin, signed peer names) is on `beta.3`. Next: CI green, `release/v0.3.0-beta.3` dry run, then tag `v0.3.0-beta.3` (ask the owner first).
-1. **Test beta.3** using `testing/v0.3.0-beta.3/TESTING_LOG.md`, then the still-open beta.2 retests (installers, checklist 4.5 and 5.3).
+0. ~~Ship the betas~~ - `v0.3.0-beta.1` (2026-12-01), `v0.3.0-beta.2` (2026-12-03) and `v0.3.0-beta.3` (2026-12-04) are published. **beta.4** (the beta.3 backlog #1 to #13) is on `beta.4`. Next: CI green, `release/v0.3.0-beta.4` dry run, then tag `v0.3.0-beta.4` (ask the owner first).
+1. **Test beta.4** using `testing/v0.3.0-beta.4/TESTING_LOG.md` (it includes the beta.3 retests and the still-open beta.2 items).
 2. **Real-project checks** (1.4): a fixture corpus of 5–10 real projects (two saved on a Mac), the "save twice, diff" noise check, fuzzing the parser.
 3. **Two-machine test** (2.5) on different networks, including presence and a Windows ↔ Mac session.
 4. Open daemon items: fill `fl_version` (1.3), how FL for Mac names AU plugins in a `.flp` (1.3), multi-parent "manual merge" push (4.4), seeder as a background service on Windows/macOS (2.3).

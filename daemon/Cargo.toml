@@ -10,7 +10,7 @@ members = [
 
 [workspace.package]
 # Keep equal to ../VERSION (CI checks it).
-version = "0.3.0-beta.3"
+version = "0.3.0-beta.4"
 edition = "2021"
 license = "MIT"
 

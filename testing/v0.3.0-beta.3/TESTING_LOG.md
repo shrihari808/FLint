@@ -1,6 +1,6 @@
 # FLint v0.3.0-beta.3 Testing Log
 
-- **Release under test:** `v0.3.0-beta.3` (not yet published; built from branch `beta.3`)
+- **Release under test:** `v0.3.0-beta.3` (published 2026-12-04; tested 2026-12-04 to 2026-12-05). Fixes are in beta.4, retest with [../v0.3.0-beta.4/TESTING_LOG.md](../v0.3.0-beta.4/TESTING_LOG.md)
 - **Test setup:** Windows (x64) + macOS (friend). FL Studio was **not** the same version: the cards show Windows on 24.2.2.4597 and macOS on 24.2.2.4259, and one macOS push came from FL Studio 2026 (26.2.0.5708), which macOS opens `.flp` files with by default.
 - **Status legend:** `[x]` Passed | `[!]` Tested with bug/issue logged | `[ ]` Not tested yet
 - **Before you start:** install beta.3 over beta.2 on both computers (Windows: the installer asks for admin). Keep a copy of any project you care about. If something fails, open the log folder (plugin: Settings, Open Log Folder) and note the time.

@@ -285,7 +285,7 @@ Request validation (unknown session, bad path) still fails synchronously with an
 | `snapshot_received` | `session_id, snapshot_id, remote` | A snapshot record became readable here (`remote: true` = from a peer). Its files may still be downloading; the daemon starts fetching the newest version's files automatically. |
 | `comment_added` | `session_id, comment_id` | A comment was added or updated, here or by a peer |
 | `crate_item_added` | `session_id, item_id` | A crate item was added |
-| `peer_presence` | `session_id, node_id, display_name, online, syncing` | A collaborator connected or disconnected, or this daemon started/stopped downloading from them (`syncing`). A peer that stops responding is shown offline after ~30 s (3 missed 10 s heartbeat checks). |
+| `peer_presence` | `session_id, node_id, display_name, online, syncing` | A collaborator connected or disconnected, or this daemon started/stopped downloading from them (`syncing`). A peer that stops responding is shown offline after ~30 s (3 missed 10 s heartbeat checks). Since 0.3.0-beta.4 each heartbeat also marks every connected collaborator online, so a peer whose "neighbor up" event was missed still shows. |
 | `job_updated` | `job: JobInfo` | A job started or finished |
 | `sessions_changed` | | A session was created, joined or rotated, or a joined session's name arrived: refresh `GET /sessions` |
 | `events_dropped` | `count` | This client fell behind and missed events: refresh everything |
@@ -306,10 +306,11 @@ The usual client loop: connect the WebSocket first, then `GET` the state, then r
 **Working copy (Pull in place, 0.3.0-beta.3).** The bound project folder is the working copy. A pull with `binding_id`:
 1. copies the current `.flp` to `<project>/.flint/backups/<unix_ms>.flp` with a `.json` sidecar (the newest 20 per file name are kept);
 2. reuses samples already on this computer with the same BLAKE3 hash (the author's path, or the project-relative destination), and never overwrites a different file: a clashing sample goes to `Samples/<hash8>/<name>` and the `.flp` points there;
-3. writes the new `.flp` to a temp file in `.flint/` and renames it over the bound file (the file name is kept), so a locked file leaves the original untouched;
-4. records the new base and a `pending_reload` in `.flint/<session>.json`, binds the requesting id and every FLint id found in the pulled file to it (ids already used by another project are skipped), and re-stamps the watcher so FLint's own write is not reported as a save.
+3. keeps this computer's FLint window (position, detached, minimized: the FL plugin-wrapper event 212 before FLint's state, matched by binding id) from the project FL Studio has open, so a reload opens FLint where this user left it (0.3.0-beta.4, `flint_flp::keep_flint_window_state`);
+4. writes the new `.flp` to a temp file in `.flint/` and renames it over the bound file (the file name is kept), so a locked file leaves the original untouched;
+5. records the new base and a `pending_reload` in `.flint/<session>.json`, binds the requesting id and every FLint id found in the pulled file to it (ids already used by another project are skipped), and re-stamps the watcher so FLint's own write is not reported as a save.
 
-FL Studio still has the old project open, so `ProjectStatus.reload_required` stays set until the plugin reports `project_opened` or a save contains the new version. If the next save is the replaced project instead, the daemon sends `pull_overwritten`. Pull and restore only ever replace the bound `.flp`, always after a backup.
+FL Studio still has the old project open, so `ProjectStatus.reload_required` stays set until the plugin reports `project_opened` or a save contains the new version. If the next save is the replaced project instead, the daemon sends `pull_overwritten`. A second pull (or a restore) before reloading keeps `open_backup_id` in `pending_reload`: the backup of the project FL Studio still has open, so saving it over two pulls is still caught (0.3.0-beta.4). Pull and restore only ever replace the bound `.flp`, always after a backup.
 
 `ProjectStatus`:
 ```json
@@ -320,12 +321,16 @@ FL Studio still has the old project open, so `ProjectStatus.reload_required` sta
   "behind_latest": false,              // true: someone pushed after the base; a push starts a branch
   "unpushed_changes": ["BPM: 124 → 128"],   // [] = nothing to push; null = see "error"
   "error": null,
-  "reload_required": { "snapshot_id": "01J...", "backup_id": "1764500000000", "reason": "pull", "since_ms": 0 },  // or null
+  "reload_required": { "snapshot_id": "01J...", "backup_id": "1764500000000", "open_backup_id": "1764400000000", "reason": "pull", "since_ms": 0 },  // or null; open_backup_id only after two pulls without a reload
   "flint_saved": true,                 // FLint is saved in the .flp; null = unknown
   "latest_author": "Bob" }             // who pushed latest_snapshot_id
 ```
 
 **Collaborator names.** Each daemon publishes its environment under `peers/<node_id>/env` with `author_id` (the document author that writes it) and `node_sig` (that author id signed with the node's key). A record counts only when it sits under its own node's key, the signature verifies and the entry's author is the signed one, so nobody can take another collaborator's name. Unsigned records from daemons before 0.3.0-beta.3 are still shown, with the node's short id after the name. Snapshot `author_node_id` claims are not verified yet.
+
+**Sync repair (0.3.0-beta.4).** iroh-docs announces a record once and fetches its content once, so a version announced while a connection failed could stay missing. Every 2 minutes the daemon syncs each session again with its known collaborators (from snapshot authors and `peers/<node>/env` keys) and downloads record contents it is missing (not `blobs/`, nothing over 1 MiB); if anything arrived it sends `sessions_changed`.
+
+**What the diff reads (0.3.0-beta.4).** Besides channels, plugins, patterns and tempo, the manifest records per mixer insert `volume`, `pan` and `mixer_params_hash` (FLP event 225: fader, pan, EQ, effect on/off and mix; Master is always listed) and per channel `automation_hash` (event 234, automation clip points). FLint's own saved state and window are ignored, so moving FLint is never a change. `flint-daemon events <old.flp> <new.flp>` lists the FLP events that differ between two saves, to find what a missed change is stored in.
 
 **Daemon files.** In the data folder: `daemon.json` (discovery), `daemon.lock` (held by the running daemon; `serve`, `seeder` and `session` commands refuse to start while another process holds it), `bindings.json`, `settings.json`, `profile.json`, and the P2P stores.
 

@@ -2,6 +2,14 @@
 
 Manual test runs of FLint releases on real machines, one folder per release under test. Automated tests live with the code (`cargo test --workspace` in `daemon/`, CI in `.github/workflows/`).
 
+## v0.3.0-beta.4
+
+Fixes for the beta.3 backlog #1 to #13, plus a warning when a different copy of the project is saved.
+
+| File | What it is |
+|---|---|
+| [TESTING_LOG.md](v0.3.0-beta.4/TESTING_LOG.md) | Full pass: clean start, retest of #1 to #13, every beta.3 feature again (including the steps beta.3 never reached), the open beta.2 items, and what logs to send |
+
 ## v0.3.0-beta.3
 
 Git-style working copy and Pull (beta.1 #8), plus Save As detection, watcher retry, a second HTTP lane in the plugin and signed collaborator names.

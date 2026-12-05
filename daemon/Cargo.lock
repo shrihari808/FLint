@@ -1026,14 +1026,14 @@ dependencies = [
 
 [[package]]
 name = "flint-core"
-version = "0.3.0-beta.3"
+version = "0.3.0-beta.4"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "flint-daemon"
-version = "0.3.0-beta.3"
+version = "0.3.0-beta.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -1062,7 +1062,7 @@ dependencies = [
 
 [[package]]
 name = "flint-flp"
-version = "0.3.0-beta.3"
+version = "0.3.0-beta.4"
 dependencies = [
  "blake3",
  "flint-core",
@@ -1073,7 +1073,7 @@ dependencies = [
 
 [[package]]
 name = "flint-sync"
-version = "0.3.0-beta.3"
+version = "0.3.0-beta.4"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1095,7 +1095,7 @@ dependencies = [
 
 [[package]]
 name = "flint-vst-scan"
-version = "0.3.0-beta.3"
+version = "0.3.0-beta.4"
 dependencies = [
  "directories",
  "flint-core",
