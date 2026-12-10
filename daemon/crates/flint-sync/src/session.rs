@@ -498,9 +498,11 @@ impl SyncNode {
 
     /// After a save of a working copy with a pending reload: did FL Studio reopen the new
     /// version (then the pending state is cleared), or save the old project over it?
+    /// `binding_id` is the binding the saved file belongs to.
     pub async fn check_pending_reload(
         &self,
         session_id: &str,
+        binding_id: &str,
         flp_path: &Path,
     ) -> Result<ReloadCheck, SyncError> {
         let (project_dir, flp_name) = split_project_path(flp_path)?;
@@ -551,6 +553,22 @@ impl SyncNode {
             set_pending_reload(&project_dir, session_id, None)?;
             return Ok(ReloadCheck::Reloaded);
         }
+        // When the new version has this binding's FLint in it, FL Studio reopening it is
+        // reported by that FLint (`project_opened`), which clears the pending state. So a
+        // save while it is still pending comes from the project opened before, even if it
+        // was edited after the pull (testing log beta.4 #8: then it matched neither version
+        // and nothing was reported).
+        let reopen_is_reported = new_version
+            .flint_instances
+            .as_ref()
+            .is_some_and(|v| v.iter().any(|f| f.binding_id == binding_id));
+        if reopen_is_reported {
+            return Ok(ReloadCheck::Overwritten {
+                pending,
+                restored_backup_id,
+            });
+        }
+        // Without FLint in it, only a save of the old project unchanged is certain.
         if let Some((_, open_path)) = open {
             let old = flint_flp::parse_flp_path(open_path)?;
             if same_music(&old, &saved) && !same_music(&old, &new_version) {
@@ -839,12 +857,27 @@ impl SyncNode {
                 })
                 .map(|(_, path)| path)
                 .unwrap_or_else(|| flp_path.clone());
-            if let Ok(local) = std::fs::read(&open_path) {
-                if let Ok((kept, n)) = flint_flp::keep_flint_window_state(&bytes, &local) {
+            // Logged either way: beta.4 #5 could not tell from the log whether this ran.
+            match std::fs::read(&open_path)
+                .map_err(|e| e.to_string())
+                .and_then(|local| {
+                    flint_flp::keep_flint_window_state(&bytes, &local).map_err(|e| e.to_string())
+                }) {
+                Ok((kept, n)) => {
+                    tracing::info!(
+                        "pull {}: kept this computer's window for {n} FLint(s) from {}",
+                        snapshot.id,
+                        open_path.display()
+                    );
                     if n > 0 {
                         bytes = kept;
                     }
                 }
+                Err(err) => tracing::warn!(
+                    "pull {}: FLint's window kept as pushed, could not read {}: {err}",
+                    snapshot.id,
+                    open_path.display()
+                ),
             }
         }
         let flint_instances = flint_flp::flint_instances(&bytes).unwrap_or_default();

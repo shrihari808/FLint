@@ -1383,6 +1383,104 @@ async fn reload_state_undone_pulls_and_restore() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// beta.4 #8: after a pull of a version with FLint in it, the old project edited and saved
+/// (matching neither version) is still reported as saved over the pull; an edit after FLint
+/// reported the reopen is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn edited_old_project_saved_over_a_pull_is_reported() {
+    let base = temp_base("edited_over_pull");
+    let project = base.join("Song");
+    std::fs::create_dir_all(&project).unwrap();
+    let flp = project.join("song.flp");
+    let mine = "facefacefacefacefacefacefaceface";
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut config = ServerConfig::new(base.join("daemon"));
+    config.port = Some(0);
+    config.network = NetworkMode::LocalOnly;
+    config.write_info_file = false;
+    config.scan_plugins = false;
+    config.watch_debounce = Duration::from_millis(200);
+    let server = server::start(config).await.expect("start server");
+    let client = Client::new(&server);
+    let mut events = client.events().await;
+
+    let (_, created) = client.post("/sessions", json!({"name": "Song"})).await;
+    let sid = created["session_id"].as_str().unwrap().to_string();
+    let bind = |opened: bool| json!({"session_id": sid, "flp_path": flp, "project_opened": opened});
+    let song = |bpm_milli: u32| with_flint_state(build_test_flp(bpm_milli, &[]), mine);
+
+    std::fs::write(&flp, song(124_000)).unwrap();
+    let (status, _) = client
+        .send(
+            reqwest::Method::PUT,
+            &format!("/bindings/{mine}"),
+            bind(false),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let v1 = push_and_wait(&client, &sid, &flp, "v1").await;
+    std::fs::write(&flp, song(128_000)).unwrap();
+    push_and_wait(&client, &sid, &flp, "v2").await;
+
+    // Pull v1; FL Studio still has v2 open, the user edits it and saves.
+    pull_working_copy(
+        &client,
+        &sid,
+        json!({"snapshot_id": v1, "binding_id": mine}),
+    )
+    .await;
+    std::fs::write(&flp, song(132_000)).unwrap();
+    let undone = wait_event(&mut events, 15, "pull_overwritten", |e| {
+        e["type"] == "pull_overwritten"
+    })
+    .await;
+    assert_eq!(undone["binding_id"], mine);
+    assert_eq!(undone["snapshot_id"], v1.as_str());
+
+    // "Keep mine", then pull v1 again; this time FLint reports the reopen.
+    let (status, kept) = client
+        .post(
+            &format!("/bindings/{mine}/reload-state"),
+            json!({"action": "keep_local"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{kept}");
+    pull_working_copy(
+        &client,
+        &sid,
+        json!({"snapshot_id": v1, "binding_id": mine}),
+    )
+    .await;
+    let (_, opened) = client
+        .send(
+            reqwest::Method::PUT,
+            &format!("/bindings/{mine}"),
+            bind(true),
+        )
+        .await;
+    assert_eq!(opened["reload_required"], Value::Null, "{opened}");
+
+    // Edited after the reopen: an ordinary save, not an overwrite.
+    std::fs::write(&flp, song(136_000)).unwrap();
+    wait_event(&mut events, 15, "the save after the reopen", |e| {
+        e["type"] == "flp_modified_on_disk" && e["diff_summary"].to_string().contains("136")
+    })
+    .await;
+    // An overwrite would be sent right after the save's status.
+    let late = tokio::time::timeout(
+        Duration::from_secs(2),
+        wait_event(&mut events, 10, "pull_overwritten", |e| {
+            e["type"] == "pull_overwritten"
+        }),
+    )
+    .await;
+    assert!(late.is_err(), "reported as an overwrite: {late:?}");
+
+    server.shutdown().await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn watcher_retries_missing_folders_and_reports_save_as_copies() {
     let base = temp_base("watch_retry");

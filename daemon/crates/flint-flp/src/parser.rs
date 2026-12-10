@@ -863,6 +863,153 @@ fn flint_wrapper_events(bytes: &[u8], events: &[EventSpan]) -> Vec<(String, usiz
     out
 }
 
+/// One plugin saved in a project, with FL Studio's wrapper settings for its window. Used by
+/// the `flint-daemon slots` diagnostic (beta.4 #5: which window FLint was saved with, and
+/// whether its slot is still there after a pull).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginSlotInfo {
+    /// `Channel 3`, `Mixer Master, slot 1` or `Mixer Insert 2, slot 4` (slots from 1).
+    pub location: String,
+    /// The plugin event's name (`Fruity Wrapper` for third-party plugins).
+    pub plugin_name: String,
+    /// The name shown on the slot, if saved.
+    pub display_name: Option<String>,
+    pub wrapper: Option<WrapperInfo>,
+    /// Size of the plugin's saved state.
+    pub state_len: usize,
+    /// The FLint binding saved in the state, when this plugin is FLint.
+    pub flint_binding_id: Option<String>,
+}
+
+/// FL Studio's wrapper event for a plugin. The fields follow PyFLP's `WrapperEvent` layout
+/// (flags at byte 16, width and height at 44 and 48); `None` when the event is shorter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrapperInfo {
+    pub len: usize,
+    pub hash: String,
+    pub flags: Option<u16>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+impl WrapperInfo {
+    fn read(payload: &[u8]) -> Self {
+        let u16_at = |at: usize| {
+            payload
+                .get(at..at + 2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        };
+        let u32_at = |at: usize| {
+            payload
+                .get(at..at + 4)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        };
+        Self {
+            len: payload.len(),
+            hash: short_hash(payload),
+            flags: u16_at(16),
+            width: u32_at(44),
+            height: u32_at(48),
+        }
+    }
+
+    /// The window flags PyFLP names, in words.
+    pub fn flag_names(&self) -> Vec<&'static str> {
+        const NAMES: [(u16, &str); 4] = [
+            (1, "visible"),
+            (2, "disabled"),
+            (4, "detached"),
+            (256, "minimized"),
+        ];
+        let flags = self.flags.unwrap_or(0);
+        NAMES
+            .iter()
+            .filter(|(bit, _)| flags & bit != 0)
+            .map(|(_, name)| *name)
+            .collect()
+    }
+}
+
+/// Every plugin saved in `bytes` (channel generators and mixer effects), in file order.
+pub fn plugin_slots(bytes: &[u8]) -> Result<Vec<PluginSlotInfo>, FlpError> {
+    #[derive(Default)]
+    struct Pending {
+        plugin_name: Option<String>,
+        display_name: Option<String>,
+        wrapper: Option<WrapperInfo>,
+        state_len: Option<usize>,
+        flint_binding_id: Option<String>,
+    }
+    impl Pending {
+        fn finish(self, location: String) -> Option<PluginSlotInfo> {
+            let state_len = self.state_len?;
+            Some(PluginSlotInfo {
+                location,
+                plugin_name: self.plugin_name.unwrap_or_default(),
+                display_name: self.display_name,
+                wrapper: self.wrapper,
+                state_len,
+                flint_binding_id: self.flint_binding_id,
+            })
+        }
+    }
+
+    let (_, _, events) = scan_events(bytes)?;
+    let mut out = Vec::new();
+    let mut is_unicode = true;
+    let mut ctx = ParseContext::Project;
+    let mut next_insert: u16 = 0;
+    let mut pending = Pending::default();
+    for e in &events {
+        let payload = &bytes[e.payload.clone()];
+        let word = || u16::from_le_bytes([payload[0], payload[1]]);
+        match e.id {
+            TEXT_VERSION => is_unicode = fl_version_uses_utf16(&decode_ascii(payload)),
+            WORD_NEW_CHAN => {
+                ctx = ParseContext::Channel(word());
+                pending = Pending::default();
+            }
+            DATA_INSERT_PARAMS => {
+                ctx = ParseContext::MixerInsert(next_insert);
+                next_insert = next_insert.saturating_add(1);
+                pending = Pending::default();
+            }
+            TEXT_PLUGIN_NAME => {
+                pending.plugin_name = Some(decode_flp_string(payload, is_unicode));
+            }
+            TEXT_DISPLAY_NAME => {
+                let name = decode_flp_string(payload, is_unicode);
+                pending.display_name = (!name.is_empty()).then_some(name);
+            }
+            DATA_PLUGIN_WRAPPER => pending.wrapper = Some(WrapperInfo::read(payload)),
+            DATA_PLUGIN_STATE => {
+                let mut found = Vec::new();
+                collect_flint_states(payload, &mut found);
+                pending.state_len = Some(payload.len());
+                pending.flint_binding_id = found.into_iter().next().map(|f| f.binding_id);
+                // A channel has one plugin; a mixer slot is numbered by the event after it.
+                if let ParseContext::Channel(ch) = ctx {
+                    let done = std::mem::take(&mut pending);
+                    out.extend(done.finish(format!("Channel {}", ch + 1)));
+                }
+            }
+            WORD_SLOT_INDEX => {
+                if let ParseContext::MixerInsert(ins) = ctx {
+                    let done = std::mem::take(&mut pending);
+                    let insert = if ins == 0 {
+                        "Master".to_string()
+                    } else {
+                        format!("Insert {ins}")
+                    };
+                    out.extend(done.finish(format!("Mixer {insert}, slot {}", word() + 1)));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
 /// A pulled project carries FL Studio's window settings for FLint (position, detached,
 /// minimized) from the computer that pushed it, so FLint could reopen minimized or off screen
 /// (testing log #9). Put back the settings each FLint had in `local`, the project this
@@ -1701,6 +1848,45 @@ mod tests {
         )]);
         let (same, n) = keep_flint_window_state(&pulled, &elsewhere).unwrap();
         assert_eq!((same, n), (pulled.clone(), 0));
+    }
+
+    #[test]
+    fn slots_show_each_plugins_window_and_flint_binding() {
+        // A 52-byte wrapper event: flags at 16, width and height at 44 and 48.
+        let wrapper = |flags: u16, w: u32, h: u32| {
+            let mut b = vec![0u8; 52];
+            b[16..18].copy_from_slice(&flags.to_le_bytes());
+            b[44..48].copy_from_slice(&w.to_le_bytes());
+            b[48..52].copy_from_slice(&h.to_le_bytes());
+            b
+        };
+        let id = "0123456789abcdef0123456789abcdef";
+        let flint = flint_xml(id, "master");
+        let minimized = wrapper(1 | 256, 160, 25);
+        let docked = wrapper(1, 540, 680);
+        let flp = flp_with_wrapped_slots(&[(&minimized, &flint), (&docked, "SHAPERBOX")]);
+
+        let slots = plugin_slots(&flp).unwrap();
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots[0].location, "Mixer Master, slot 1");
+        assert_eq!(slots[0].plugin_name, "Fruity Wrapper");
+        assert_eq!(slots[0].flint_binding_id.as_deref(), Some(id));
+        let w = slots[0].wrapper.as_ref().unwrap();
+        assert_eq!((w.width, w.height), (Some(160), Some(25)));
+        assert_eq!(w.flag_names(), vec!["visible", "minimized"]);
+        assert_eq!(slots[1].location, "Mixer Master, slot 2");
+        assert_eq!(slots[1].flint_binding_id, None);
+        assert_eq!(slots[1].state_len, "SHAPERBOX".len());
+        let w = slots[1].wrapper.as_ref().unwrap();
+        assert_eq!(
+            (w.width, w.height, w.flag_names()),
+            (Some(540), Some(680), vec!["visible"])
+        );
+
+        // A short wrapper event: sizes unknown, nothing read past its end.
+        let short = flp_with_wrapped_slots(&[(b"tiny", &flint)]);
+        let w = plugin_slots(&short).unwrap()[0].wrapper.clone().unwrap();
+        assert_eq!((w.len, w.flags, w.width), (4, None, None));
     }
 
     #[test]

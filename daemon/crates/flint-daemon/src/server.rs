@@ -1993,7 +1993,7 @@ async fn on_flp_saved(state: &AppState, binding_id: &str) {
         .insert(binding_id.to_string(), stamp);
     let check = state
         .node
-        .check_pending_reload(&binding.session_id, &binding.flp_path)
+        .check_pending_reload(&binding.session_id, binding_id, &binding.flp_path)
         .await;
     let status = project_status(state, binding).await;
     // A pull or restore may have replaced the file while this ran; then its own (newer)

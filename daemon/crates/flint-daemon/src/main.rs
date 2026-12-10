@@ -55,6 +55,12 @@ enum Commands {
         /// Newer save (.flp)
         new: PathBuf,
     },
+    /// List every plugin saved in a project with its slot, FL Studio's window settings for it
+    /// (size, visible, detached, minimized) and, for FLint, its binding
+    Slots {
+        /// Project save (.flp)
+        path: PathBuf,
+    },
     /// Scan installed VST3/VST2/CLAP plugins on this machine
     ScanPlugins {
         /// Additional plugin directories to scan
@@ -269,6 +275,7 @@ async fn main() -> Result<()> {
         Some(Commands::Inspect { path, json }) => cmd_inspect(path, json),
         Some(Commands::Diff { old, new, json }) => cmd_diff(old, new, json),
         Some(Commands::Events { old, new }) => cmd_events(old, new),
+        Some(Commands::Slots { path }) => cmd_slots(path),
         Some(Commands::ScanPlugins { extra_dirs, json }) => cmd_scan_plugins(extra_dirs, json),
         Some(Commands::Check {
             path,
@@ -853,6 +860,43 @@ fn cmd_events(old: PathBuf, new: PathBuf) -> Result<()> {
     }
     if !any {
         println!("  no differences");
+    }
+    Ok(())
+}
+
+fn cmd_slots(path: PathBuf) -> Result<()> {
+    let bytes = std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    let slots = flint_flp::plugin_slots(&bytes)
+        .with_context(|| format!("cannot parse {}", path.display()))?;
+    println!("{} plugins in {}", slots.len(), path.display());
+    for s in slots {
+        let name = match &s.display_name {
+            Some(shown) if *shown != s.plugin_name => format!("{} '{shown}'", s.plugin_name),
+            _ => s.plugin_name.clone(),
+        };
+        let flint = s
+            .flint_binding_id
+            .map(|id| format!(" [FLint, binding {id}]"))
+            .unwrap_or_default();
+        let window = match &s.wrapper {
+            Some(w) => {
+                let size = match (w.width, w.height) {
+                    (Some(wd), Some(h)) => format!("{wd}x{h}"),
+                    _ => "size ?".to_string(),
+                };
+                let flags = w.flags.map_or("?".to_string(), |f| format!("{f:#06x}"));
+                let names = w.flag_names().join(", ");
+                format!(
+                    "window {size}, flags {flags} ({names}), wrapper {} bytes {}",
+                    w.len, w.hash
+                )
+            }
+            None => "no wrapper event".to_string(),
+        };
+        println!(
+            "  {}: {name}{flint}\n      {window}; state {} bytes",
+            s.location, s.state_len
+        );
     }
     Ok(())
 }
